@@ -1,0 +1,10 @@
+# PLI: gitleaks settings for this repository (read by controle-publication and by `gitleaks git` / `gitleaks dir`).
+# The default rules apply; the settings table (src/pli/config/table.json, docs/reglages.md) names each setting
+# "family.name" under a "key" field, which the generic-api-key rule takes for a key: such a value is no secret.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "PLI setting names (family.name) in the settings table"
+regexTarget = "secret"
+regexes = ['''^[a-z][a-z0-9_]*\.[a-z0-9_]+$''']

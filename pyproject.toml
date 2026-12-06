@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pli"
+dynamic = ["version"]
+description = "PLI (Parallel Linked Inference): LLM inference for Apple Silicon, tuned for the M1 Ultra (GPU, CPU and Neural Engine), forked from the upstream engine 0.6.6"
+readme = "README.md"
+requires-python = ">=3.11,<3.15"   # MLX 0.32.2 and 0.32.3 publish wheels for Python 3.10 to 3.14
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "LICENSES/*"]
+authors = [{ name = "Nicolas F. (nicopingu)" }, { name = "the upstream engine contributors" }]
+keywords = ["llm", "mlx", "apple-silicon", "neural-engine", "inference", "speculative-decoding", "openai"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Apple Silicon (macOS) only. mlx-lm stays below its next minor (the families build on its models).
+dependencies = [
+  # the prompt kernels and SSD streaming are tested on MLX 0.32.2, 0.32.3 and 0.32.5 (#88; 0.32.5 in service since 02/12/2026)
+  "mlx>=0.32.2,<0.32.6; sys_platform == 'darwin'",
+  "mlx-lm>=0.31.3,<0.33; sys_platform == 'darwin'",
+  "numpy>=1.26",
+  "huggingface-hub>=0.24",
+]
+
+[project.optional-dependencies]
+tui = ["rich>=14,<16", "prompt-toolkit>=3.0.51,<4"]
+test = ["pytest>=8", "rich>=14,<16", "prompt-toolkit>=3.0.51,<4"]
+# --ssd-experts builds a small MLX extension on first use with MLX's own nanobind (MLX 0.32.2 takes 2.15.0, 0.32.3 3.0.1,
+# 0.32.4 and 0.32.5 3.1.0: streaming/build.py NANOBIND)
+ssd = ["cmake>=3.27; sys_platform == 'darwin'", "nanobind==3.0.1; sys_platform == 'darwin'"]
+vision = ["Pillow>=10", "transformers>=5.3,<6", "mlx-vlm>=0.7.3,<0.9; sys_platform == 'darwin'"]
+# response_format, guided_* and structured_outputs on every server: grammar-shaped replies (xgrammar brings torch)
+grammar = ["xgrammar>=0.2.8,<0.3"]
+
+[project.urls]
+Homepage = "https://github.com/nicopingu/pli"
+Source = "https://github.com/nicopingu/pli"
+Issues = "https://github.com/nicopingu/pli/issues"
+
+[project.scripts]
+pli = "pli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"pli.control.assets" = ["*.json"]
+"pli.bench.data" = ["*.json", "*.txt"]
+"pli.drafters.vendor.z_lab_dflash" = ["README.md"]
+"pli.additions" = ["profiles/*/*.env", "extended-list-*.txt"]
+"pli.config" = ["table.json", "catalog.json"]
+"pli.additions.ane" = ["build.sh", "native/*.c", "native/*.mm", "native/*.hpp", "native/*/*.mm", "native/*/*.hpp", "native/LICENSE-splash"]
+"pli.families.qwen3_5" = ["*.json"]
+"pli.gen" = ["*.json"]
+"pli.webui" = ["static/*"]
+"pli.families.nemotron_h" = ["*.txt"]
+"pli.families.qwen4_exp" = ["*.txt"]
+"pli.streaming.hostsync" = ["*.cpp", "CMakeLists.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["src/pli/families/deepseek_v4/vendor"]   # third-party code kept unmodified
+
+[tool.setuptools.dynamic]
+version = { attr = "pli.__version__" }

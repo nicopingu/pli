@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""tools/h3mlx-quantize (PLI 7.6.6, a trial of the H3 DiT in 8 bits; named h3mlx-quantifier before 7.8.1): quantizes the
+published BF16 DiT (FL2VA/transformer) file by file, never holding the whole model in memory (about 5 GB at a time, instead
+of the 62 GB that minimax-h3-mlx's build_quant.py needs). Same recipe as gen/h3mlx/quantize.py (same layers, same widths),
+same output folder: config.json, safetensors shards, index, quant_config.json; load_dit reads it as is, and flux_ssd reads
+it block by block (--ssd-streaming).
+
+  PYTHONPATH=src tools/h3mlx-quantize SOURCE OUTPUT [--bits 8] [--group-size 64] [--adaln-bits 8|0]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="h3mlx-quantize", description=__doc__.splitlines()[0])
+    p.add_argument("source", help="published BF16 transformer folder (config.json and shards)")
+    p.add_argument("output")
+    p.add_argument("--bits", type=int, default=8, choices=(4, 6, 8))
+    p.add_argument("--group-size", type=int, default=64)
+    p.add_argument("--adaln-bits", type=int, default=8, help="0: adaln_proj left in BF16")
+    a = p.parse_args(argv)
+
+    from pli.gen.h3mlx.config import DiTConfig
+    from pli.gen.h3mlx.dit import MiniMaxH3DiT
+    from pli.gen.h3mlx.load import SKIP_KEYS, is_fp32_key, shard_paths
+    from pli.gen.h3mlx.quantize import QuantConfig
+
+    src, out = Path(a.source), Path(a.output)
+    out.mkdir(parents=True, exist_ok=True)
+    qc = QuantConfig(bits=a.bits, group_size=a.group_size, quantize_adaln=a.adaln_bits > 0,
+                     adaln_bits=a.adaln_bits or 8)
+    # the paths of the linear layers, read from the model's tree (its weights are never evaluated: nothing is allocated)
+    model = MiniMaxH3DiT(DiTConfig.from_json(src / "config.json"))
+    linears = {path for path, m in model.named_modules() if isinstance(m, nn.Linear)}
+    del model
+    widths: dict[int, int] = {}
+    weight_map: dict[str, str] = {}
+    total = 0
+    chunks = shard_paths(src)
+    t0 = time.perf_counter()
+    for i, chunk in enumerate(chunks, start=1):
+        read_from = mx.load(str(chunk))
+        output: dict[str, mx.array] = {}
+        for key, t in read_from.items():
+            if key in SKIP_KEYS:
+                continue
+            path, _, name = key.rpartition(".")
+            bits = qc.bits_for(path) if (name == "weight" and path in linears) else None
+            if bits is not None and t.shape[-1] % qc.group_size == 0:
+                w, s, b = mx.quantize(t, group_size=qc.group_size, bits=bits)
+                output[f"{path}.weight"], output[f"{path}.scales"], output[f"{path}.biases"] = w, s, b
+                widths[bits] = widths.get(bits, 0) + 1
+            else:
+                output[key] = t.astype(mx.float32) if is_fp32_key(key) and t.dtype != mx.float32 else t
+        mx.eval(list(output.values()))
+        name_chunk = f"model-{i:05d}-of-{len(chunks):05d}.safetensors"
+        mx.save_safetensors(str(out / name_chunk), output, metadata={"format": "mlx"})
+        for key, t in output.items():
+            weight_map[key] = name_chunk
+            total += t.nbytes
+        print(f"{name_chunk}: {len(output)} tensors, {sum(t.nbytes for t in output.values()) / 1e9:.2f} GB, "
+              f"{time.perf_counter() - t0:.0f} s", flush=True)
+        del read_from, output
+        mx.clear_cache()
+    recipe = {"bits": a.bits, "group_size": a.group_size, "quantize_adaln": a.adaln_bits > 0,
+              "adaln_bits": a.adaln_bits or None, "quantized_layers": {str(k): v for k, v in sorted(widths.items())},
+              "gb_on_disk": round(total / 1e9, 2), "source": str(src), "tool": "tools/h3mlx-quantize (PLI 7.6.6)"}
+    (out / "quant_config.json").write_text(json.dumps(recipe, indent=2))
+    (out / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {"total_size": total, "quantization": json.dumps(recipe)}, "weight_map": weight_map}, indent=2))
+    shutil.copy(src / "config.json", out / "config.json")
+    print(json.dumps(recipe), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

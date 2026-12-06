@@ -1,0 +1,10 @@
+{
+  "voice": {
+    "kokoro-siwis": {
+      "model": "kokoro",
+      "memory_gb": 3,
+      "voice": "ff_siwis",
+      "lang_code": "f"
+    }
+  }
+}

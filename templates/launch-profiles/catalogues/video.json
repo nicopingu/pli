@@ -1,0 +1,13 @@
+{
+  "h3": "${PLI_H3}",
+  "default": "h3",
+  "ssd_streaming": true,
+  "models": {
+    "h3": {
+      "path": "${PLI_MODELE_VIDEO}",
+      "memory_gb": 12,
+      "resident_memory_gb": 43
+    }
+  },
+  "lora": {}
+}

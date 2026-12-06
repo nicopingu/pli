@@ -1,0 +1,109 @@
+/* PLI page: Pico CSS 2.1.1 (pico.min.css, MIT) gives the look; this file only lays out what Pico has no part for. */
+:root { --pico-font-size: 87.5%; --pli-ok: var(--pico-ins-color); --pli-bad: var(--pico-del-color); --pli-warn: #b36b00; }
+@media (min-width: 1280px) { :root { --pico-font-size: 87.5%; } }
+@media (min-width: 1536px) { :root { --pico-font-size: 87.5%; } }
+body { min-height: 100vh; }
+.bar-top { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; padding: .5rem 1rem; position: sticky; top: 0; z-index: 5;
+  background: var(--pico-background-color); border-bottom: 1px solid var(--pico-muted-border-color); }
+.brand { display: flex; align-items: center; gap: .5rem; } .brand small { color: var(--pico-muted-color); }
+.logo { width: 1.6rem; height: 1.6rem; color: var(--pico-contrast); }
+#tabs { display: flex; gap: .25rem; flex: 1; flex-wrap: wrap; justify-content: flex-start; }
+#tabs button { padding: .3rem .7rem; margin: 0; width: auto; background: none; border: 0; color: var(--pico-muted-color); }
+#tabs button.on { color: var(--pico-primary); border-bottom: 2px solid var(--pico-primary); border-radius: 0; }
+.tools { display: flex; gap: .5rem; align-items: center; } .tools select, .tools input, .tools button { margin: 0; width: auto; padding: .3rem .6rem; }
+#auth { display: flex; gap: .5rem; align-items: center; }
+main { padding-top: 1rem; }
+#banner { padding: .4rem 1rem; color: var(--pli-warn); border-bottom: 1px solid var(--pico-muted-border-color); }
+article { margin-bottom: 1rem; padding: .8rem 1rem; }
+article h2 { margin: 0 0 .5rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--pico-muted-color); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+.big { font-size: 1.5rem; font-weight: 600; line-height: 1.2; }
+.mute, small.mute { color: var(--pico-muted-color); } .mono { font-family: var(--pico-font-family-monospace); font-size: .85em; }
+.ok { color: var(--pli-ok); } .bad { color: var(--pli-bad); }
+.row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin: .3rem 0; } .row > * { margin-bottom: 0; width: auto; }
+.bar { height: 8px; background: var(--pico-muted-border-color); border-radius: 4px; overflow: hidden; margin: 3px 0 8px; }
+.bar i { display: block; height: 100%; background: var(--pico-primary); } .bar i.cache { background: var(--pli-warn); }
+.badge { display: inline-block; font-size: .75em; padding: 0 .5em; border-radius: 1em; border: 1px solid var(--pico-muted-border-color); color: var(--pico-muted-color); margin-left: .4em; }
+.badge.live { color: var(--pli-ok); border-color: var(--pli-ok); } .badge.restart { color: var(--pli-warn); border-color: var(--pli-warn); } .badge.key { color: var(--pli-bad); border-color: var(--pli-bad); }
+.setting { padding: .5rem 0; border-bottom: 1px solid var(--pico-muted-border-color); display: grid; grid-template-columns: minmax(220px, 1fr) 2fr; gap: .6rem; }
+.setting .help { color: var(--pico-muted-color); font-size: .85em; }
+.pending { position: sticky; bottom: 0; display: flex; gap: .6rem; align-items: center; border: 1px solid var(--pico-primary); }
+#toast { position: fixed; right: 1rem; bottom: 1rem; max-width: 420px; display: flex; flex-direction: column; gap: .5rem; z-index: 30; }
+#toast div { background: var(--pico-card-background-color); border-left: 4px solid var(--pli-ok); padding: .6rem .9rem; border-radius: var(--pico-border-radius); box-shadow: var(--pico-card-box-shadow); }
+#toast div.err { border-left-color: var(--pli-bad); }
+.overlay { position: fixed; inset: 0; background: rgba(10, 12, 18, .62); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.overlay article { max-width: 560px; width: 92%; }
+.steps { color: var(--pico-muted-color); font-size: .85em; margin-bottom: .5rem; }
+svg.spark { width: 100%; height: 44px; } svg.spark polyline { fill: none; stroke: var(--pico-primary); stroke-width: 1.6; }
+table { margin-bottom: 0; } td, th { padding: .3rem .5rem; }
+
+/* Inference view */
+.ico { width: 1.1em; height: 1.1em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -.18em; flex: none; }
+.tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .8rem; }
+.tile { margin: 0 0 1rem; padding: .6rem .8rem; } .tile progress { margin: .3rem 0; height: .4rem; } .tile small { display: block; }
+.infgrid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.req { display: grid; grid-template-columns: minmax(9rem, 1.2fr) minmax(12rem, 1.3fr) minmax(0, 2.5fr) 2rem; gap: .6rem; align-items: center; padding: .35rem 0;
+  border-bottom: 1px solid var(--pico-muted-border-color); }
+.req.head { border-bottom-width: 2px; } .req.done { color: var(--pico-muted-color); } .req .who { display: flex; gap: .4rem; align-items: center; min-width: 0; }
+.req .who b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .req .info { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pips { display: grid; grid-template-columns: repeat(5, 1fr); gap: .3rem; } .pipname { text-align: center; font-size: .7rem; color: var(--pico-muted-color); }
+.pip { height: .7rem; border-radius: .35rem; background: var(--pico-muted-border-color); overflow: hidden; }
+.pip i { display: block; height: 100%; background: var(--pico-primary); } .pip.now i { animation: pli-pulse 1.4s ease-in-out infinite; } .pip.bad i { background: var(--pli-bad); }
+@keyframes pli-pulse { 50% { opacity: .45; } }
+button.icon { padding: .2rem; margin: 0; width: 2rem; height: 2rem; line-height: 1; } span.icon { width: 2rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .4rem; }
+.chip { display: inline-flex; gap: .35rem; align-items: center; padding: .25rem .6rem; border: 1px solid var(--pico-muted-border-color); border-radius: 1rem; }
+ul.moves { list-style: none; padding: 0; margin: .4rem 0 0; } ul.moves li { list-style: none; display: grid; grid-template-columns: 1.4rem 6.6rem minmax(4rem, auto) 1fr; gap: .4rem;
+  align-items: center; padding: .2rem 0; border-bottom: 1px solid var(--pico-muted-border-color); font-size: .9em; margin: 0; }
+details.more summary { color: var(--pico-muted-color); }
+@media (max-width: 1100px) { .infgrid { grid-template-columns: 1fr; } .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .req { grid-template-columns: 1fr; } }
+/* (i) of each setting: Pico's data-tooltip, wrapped (Pico keeps tooltips on one line) */
+.info { display: inline-flex; align-items: center; justify-content: center; width: 1.05rem; height: 1.05rem; margin: 0 .35rem; border: 1px solid var(--pico-muted-color);
+  border-radius: 50%; font-size: .7rem; font-style: italic; font-weight: 600; color: var(--pico-muted-color); border-bottom-style: solid !important; vertical-align: .1em; }
+.info[data-tooltip]::before { white-space: normal; width: max-content; max-width: 22rem; text-align: left; font-style: normal; font-weight: 400; line-height: 1.35; }
+
+/* PLI 6.1.2: Inference view as r2d2's dashboard */
+.sectitle { display: block; margin: .2rem 0 .4rem; color: var(--pico-muted-color); text-transform: uppercase; letter-spacing: .06em; font-size: .72rem; }
+.tile svg.curve { width: 100%; height: 28px; display: block; margin: .2rem 0; }
+.tile svg.curve polyline { fill: none; stroke: var(--pico-primary); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.tile-ring { display: flex; gap: .7rem; align-items: center; } .tile-ring svg.ring { width: 3.4rem; height: 3.4rem; flex: none; transform: rotate(0deg); }
+.models { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .8rem; }
+.model { margin: 0; padding: .6rem .8rem; } .model.busy { border-left: 3px solid var(--pico-primary); } .model.off { opacity: .55; }
+.model .who { display: flex; gap: .4rem; align-items: center; } .model .who small { margin-left: auto; }
+.model .loaded { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9em; }
+.marks { display: flex; flex-wrap: wrap; gap: .3rem; margin: .3rem 0; } .marks span { font-size: .75em; padding: 0 .5em; border: 1px solid var(--pico-muted-border-color); border-radius: 1em; }
+.model ul.moves li { grid-template-columns: 1.4rem 4.6rem 1fr; }
+button.linkish { background: none; border: 0; padding: 0; margin: .2rem 0 0; width: auto; color: var(--pico-primary); font-size: .85em; }
+.coltitle { display: flex; gap: .8rem; align-items: center; margin: 0 0 .5rem; color: var(--pico-muted-color); font-size: .85em; }
+.legend { margin-left: auto; display: inline-flex; gap: .35rem; align-items: center; font-size: .9em; }
+.legend i { display: inline-block; width: 1.4rem; height: .7rem; border-radius: .35rem; border: 1.5px solid var(--pico-muted-color); margin-left: .5rem; }
+.legend i.l-wait { border-style: dashed; } .legend i.l-read { background: linear-gradient(90deg, #DCE5FB 50%, transparent 50%); }
+.legend i.l-write { background: linear-gradient(90deg, #9DB4F0 50%, #DCE5FB 50%); }
+.gauge { position: relative; overflow: hidden; border: 1.5px solid; border-radius: .5rem; margin: 0 0 .4rem; padding: .35rem .6rem; cursor: pointer; color: #1d2433; }
+.gauge.g-queue { border-style: dashed; } .gauge > i { position: absolute; left: 0; top: 0; bottom: 0; }
+.gauge-text { position: relative; display: flex; gap: .5rem; align-items: center; min-width: 0; }
+.gauge-text b { white-space: nowrap; } .gauge-text .stage { opacity: .75; white-space: nowrap; }
+.excerpt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .8; font-size: .9em; }
+.ginfo { white-space: nowrap; margin-left: auto; } .gauge button.icon { width: 1.7rem; height: 1.7rem; }
+.gauge.open, .donecard.open { outline: 2px solid var(--pico-primary); }
+.donegrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: .5rem; }
+.donecard { display: flex; flex-direction: column; gap: .1rem; padding: .4rem .6rem; border: 1px solid var(--pico-muted-border-color); border-radius: .5rem;
+  font-size: .88em; opacity: .8; cursor: pointer; min-width: 0; } .donecard span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reqdetail dl { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .8rem; margin: .4rem 0 0; } .reqdetail dt { color: var(--pico-muted-color); }
+.reqdetail dd { margin: 0; overflow-wrap: anywhere; } .reqdetail .row button { margin-left: auto; }
+/* Pico styles every [role=button] as a button: the gauges and cards keep their own look */
+.gauge[role=button], .donecard[role=button] { display: block; width: 100%; text-align: left; font-weight: inherit; font-size: inherit; line-height: inherit;
+  box-shadow: none; transition: none; }
+.donecard[role=button] { display: flex; background: var(--pico-card-background-color); color: var(--pico-contrast); border: 1px solid var(--pico-muted-border-color); font-size: .88em; padding: .4rem .6rem; }
+.gauge[role=button]:focus, .donecard[role=button]:focus { box-shadow: none; }
+/* a waiting request blinks while its model loads (Nicolas, 25/11) */
+.gauge.g-loading { animation: pli-blink 1s ease-in-out infinite; }
+@keyframes pli-blink { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .gauge.g-loading { animation: none; border-style: dotted; } }
+
+/* PLI 7.6.4: the expert tabs as a sub-menu under the main tabs */
+#subtabs { display: flex; gap: .25rem; flex-wrap: wrap; padding: .15rem 1rem .35rem; border-bottom: 1px solid var(--pico-muted-border-color); }
+#subtabs button { padding: .2rem .6rem; margin: 0; width: auto; background: none; border: 0; color: var(--pico-muted-color); font-size: .9em; }
+#subtabs button.on { color: var(--pico-primary); border-bottom: 2px solid var(--pico-primary); border-radius: 0; }
+#tabs button.level.on-level { color: var(--pico-primary); }

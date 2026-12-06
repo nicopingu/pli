@@ -1,0 +1,13 @@
+--- a/utils/nax_attention.py
++++ b/utils/nax_attention.py
+@@ -61,8 +61,8 @@
+ 
+ import mlx.core as mx
+ 
+-from omlx.custom_kernels.nax import is_nax_available
+-from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
++from ..._compat import is_nax_available
++from ..custom_kernels.nax_tiles import NAX_TILE_HEADER
+ 
+ logger = logging.getLogger(__name__)
+ 

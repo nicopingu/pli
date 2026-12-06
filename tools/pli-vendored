@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""tools/pli-vendored: the code PLI took from other projects (VENDORED.json), its version, and its updates.
+
+Usage:
+  tools/pli-vendored list                    each component: upstream, the ref it was taken at, license, local state
+  tools/pli-vendored check [NAME]            fetch the upstream (git, in ~/.cache/pli-vendored) and say whether the
+                                             vendored files changed upstream since their ref, and in how many commits
+  tools/pli-vendored record NAME             write vendored-patches/NAME.patch: PLI's changes to the files (local vs
+                                             upstream at ref); run it after changing a vendored file
+  tools/pli-vendored diff NAME [REF]         what the upstream changed in the vendored files from ref to REF (default:
+                                             upstream HEAD)
+  tools/pli-vendored update NAME [REF]       take the files at REF (default HEAD), re-apply PLI's patch, set the ref in
+                                             VENDORED.json; stops without writing anything if the patch does not apply
+  tools/pli-vendored packages                the Python packages PLI depends on: installed version, the range
+                                             pyproject.toml allows, the newest on PyPI
+
+Hugging Face components (kind "hf") are listed and recorded by hand: check says so. Nothing is pushed anywhere.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "VENDORED.json"
+PATCHES = ROOT / "vendored-patches"
+CACHE = Path.home() / ".cache" / "pli-vendored"
+
+
+def load() -> dict:
+    return json.loads(MANIFEST.read_text())
+
+
+def save(data: dict) -> None:
+    MANIFEST.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+
+
+def component(data: dict, name: str) -> dict:
+    for c in data["components"]:
+        if c["name"] == name:
+            return c
+    sys.exit(f"no component {name!r} in VENDORED.json")
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and r.returncode:
+        sys.exit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def fetch(c: dict) -> Path:
+    if c["kind"] != "git":
+        sys.exit(f"{c['name']}: {c['kind']} upstream, checked by hand")
+    repo = CACHE / c["name"]
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if not repo.exists():
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", c["upstream"], str(repo)], check=True)
+    else:
+        git(repo, "fetch", "-q", "origin")
+    git(repo, "remote", "set-head", "origin", "-a", check=False)
+    return repo
+
+
+def head(repo: Path) -> str:
+    return git(repo, "rev-parse", "--short", "origin/HEAD").strip()
+
+
+def upstream_paths(c: dict) -> list[str]:
+    return [f"{c['upstream_dir']}/{f}" for f in c["files"]]
+
+
+def show(repo: Path, ref: str, path: str) -> str | None:
+    r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{path}"], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def local_vs(repo: Path, c: dict, ref: str) -> str:
+    """Unified diff upstream-at-ref -> local, over the vendored files."""
+
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for f, up in zip(c["files"], upstream_paths(c)):
+            text = show(repo, ref, up)
+            a = Path(tmp) / f
+            a.parent.mkdir(parents=True, exist_ok=True)     # files in subfolders (inkling2-omlx-helpers)
+            a.write_text(text or "")
+            b = ROOT / c["local_dir"] / f
+            r = subprocess.run(["diff", "-u", "--label", f"a/{f}", "--label", f"b/{f}", str(a), str(b)],
+                               capture_output=True, text=True)
+            out.append(r.stdout)
+    return "".join(out)
+
+
+def cmd_list(data: dict) -> None:
+    print(f"{'name':22} {'kind':4} {'ref':9} {'license':11} {'files':>5}  local changes")
+    for c in data["components"]:
+        missing = [f for f in c["files"] if not (ROOT / c["local_dir"] / f).exists()]
+        state = f"MISSING {', '.join(missing)}" if missing else c.get("local_changes") or ""
+        print(f"{c['name']:22} {c['kind']:4} {str(c['ref'] or '?'):9} {c['license']:11} {len(c['files']):>5}  {state}")
+        print(f"{'':22} {c['upstream']}  ({c['upstream_dir']} -> {c['local_dir']})")
+
+
+def cmd_check(data: dict, name: str | None) -> None:
+    for c in data["components"]:
+        if name and c["name"] != name:
+            continue
+        if c["kind"] != "git":
+            print(f"{c['name']}: {c['kind']} upstream at {c['ref']}: check by hand ({c['upstream']})")
+            continue
+        repo = fetch(c)
+        new = head(repo)
+        ref = c["ref"]
+        if not ref:
+            same = all(show(repo, new, up) == (ROOT / c["local_dir"] / f).read_text()
+                       for f, up in zip(c["files"], upstream_paths(c)))
+            print(f"{c['name']}: no ref recorded; local files {'equal' if same else 'differ from'} upstream {new}")
+            continue
+        log = git(repo, "log", "--oneline", f"{ref}..{new}", "--", *upstream_paths(c)).strip().splitlines()
+        if not log:
+            print(f"{c['name']}: up to date (vendored files unchanged upstream since {ref}; upstream at {new})")
+        else:
+            print(f"{c['name']}: {len(log)} upstream commit(s) touch the vendored files since {ref} (upstream at {new}):")
+            for line in log[:12]:
+                print("   " + line)
+
+
+def cmd_record(data: dict, name: str) -> None:
+    c = component(data, name)
+    if c["kind"] != "git" or not c["ref"]:
+        sys.exit(f"{name}: record needs a git upstream with a ref")
+    patch = local_vs(fetch(c), c, c["ref"])
+    PATCHES.mkdir(exist_ok=True)
+    out = PATCHES / f"{name}.patch"
+    if patch:
+        out.write_text(patch)
+        print(f"{out.relative_to(ROOT)}: {patch.count(chr(10))} lines")
+    else:
+        out.unlink(missing_ok=True)
+        print(f"{name}: identical to upstream {c['ref']} (no patch)")
+
+
+def cmd_diff(data: dict, name: str, ref: str | None) -> None:
+    c = component(data, name)
+    repo = fetch(c)
+    sys.stdout.write(git(repo, "diff", f"{c['ref']}..{ref or head(repo)}", "--", *upstream_paths(c)))
+
+
+def cmd_update(data: dict, name: str, ref: str | None) -> None:
+    c = component(data, name)
+    repo = fetch(c)
+    new = ref or head(repo)
+    patch = local_vs(repo, c, c["ref"]) if c["ref"] else ""
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / "stage"
+        stage.mkdir()
+        for f, up in zip(c["files"], upstream_paths(c)):
+            text = show(repo, new, up)
+            if text is None:
+                sys.exit(f"{name}: {up} no longer exists upstream at {new}: update by hand")
+            (stage / f).parent.mkdir(parents=True, exist_ok=True)
+            (stage / f).write_text(text)
+        if patch:
+            r = subprocess.run(["patch", "-p1", "-d", str(stage), "--forward", "--batch"], input=patch, text=True,
+                               capture_output=True)
+            if r.returncode:
+                sys.exit(f"{name}: PLI's patch does not apply on {new}; nothing written.\n{r.stdout}{r.stderr}")
+        for f in c["files"]:
+            (ROOT / c["local_dir"] / f).parent.mkdir(parents=True, exist_ok=True)
+            (ROOT / c["local_dir"] / f).write_text((stage / f).read_text())
+    c["ref"] = new
+    save(data)
+    print(f"{name}: files taken at {new}{' with PLI’s patch re-applied' if patch else ''}; run the tests, then "
+          f"tools/pli-vendored record {name}")
+
+
+def cmd_packages() -> None:
+    import re
+    from importlib import metadata
+
+    text = (ROOT / "pyproject.toml").read_text()
+    specs = re.findall(r'"([A-Za-z0-9_.-]+)([<>=!~][^";]*)?(?:;[^"]*)?"', text.split("[project.urls]")[0])
+    seen = set()
+    print(f"{'package':16} {'installed':12} {'allowed':22} newest on PyPI")
+    for name, spec in specs:
+        if name.lower() in seen or name in ("python",):
+            continue
+        seen.add(name.lower())
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = "-"
+        r = subprocess.run([sys.executable, "-m", "pip", "index", "versions", name], capture_output=True, text=True)
+        m = re.search(r"\(([^)]+)\)", r.stdout)
+        print(f"{name:16} {have:12} {spec or '':22} {m.group(1) if m else '?'}")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    data = load()
+    cmd, rest = args[0], args[1:]
+    if cmd == "list":
+        cmd_list(data)
+    elif cmd == "check":
+        cmd_check(data, rest[0] if rest else None)
+    elif cmd == "record" and rest:
+        cmd_record(data, rest[0])
+    elif cmd == "diff" and rest:
+        cmd_diff(data, rest[0], rest[1] if len(rest) > 1 else None)
+    elif cmd == "update" and rest:
+        cmd_update(data, rest[0], rest[1] if len(rest) > 1 else None)
+    elif cmd == "packages":
+        cmd_packages()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

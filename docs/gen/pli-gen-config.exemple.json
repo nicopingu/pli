@@ -1,0 +1,28 @@
+{
+  "_note": "Example: replace /chemin/pli with your directory (absolute paths). tools/pli-profil writes these files with the machine's paths (templates/launch-profiles).",
+  "reserve_gb": 6,
+  "disk_read": {
+    "video": true,
+    "image": false
+  },
+  "families": {
+    "image": {
+      "argv": [
+        "/chemin/pli/venvs/mflux/bin/python",
+        "-I",
+        "/chemin/pli/source/src/pli/gen/child_image.py",
+        "--port",
+        "{port}",
+        "--catalog",
+        "/chemin/pli/source/docs/gen/catalogue-image.exemple.json",
+        "--outputs",
+        "/chemin/pli/sorties/images"
+      ],
+      "port": 18101,
+      "memory_gb": 26,
+      "unload_delay_s": 300,
+      "sante_delai_s": 60,
+      "relais_delai_s": 900
+    }
+  }
+}

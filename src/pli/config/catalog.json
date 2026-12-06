@@ -1,0 +1,171 @@
+{
+ "version": 1,
+ "note": "PLI 7.8.0 model catalog for pli recommend. memory_gb: what the model holds in memory once served (weights, its draft and a 32k context), measured on a Mac Studio M1 Ultra unless marked estimated. Every repo is the one PLI loads; sizes on disk are asked of the Hub when downloading.",
+ "categories": {
+  "text": "chat, code and tool calls",
+  "router": "a small fast model that sorts requests and answers simple ones",
+  "image": "image generation",
+  "voice": "speech synthesis",
+  "transcription": "speech to text"
+ },
+ "models": [
+  {
+   "id": "qwen4-35b-a3b",
+   "category": "text",
+   "title": "Qwen4-35B-A3B (MoE, 3B active), 4-bit oQ4e with its MTP head",
+   "repos": [
+    "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+   ],
+   "family": "qwen4_exp",
+   "memory_gb": 34.0,
+   "vision": true,
+   "speed": "writes about 100 tokens/s (code), reads 900 tokens/s",
+   "rank": 1,
+   "options": {
+    "low_memory": {
+     "args": [
+      "--ple-on-ssd"
+     ],
+     "memory_gb": 22.0,
+     "needs_disk_mb_s": 1500,
+     "speed": "about 91 tokens/s: its n-gram table read from the SSD"
+    }
+   },
+   "serve": [
+    "--vision",
+    "--context",
+    "131072"
+   ],
+   "tokenizer_from": "Qwen/Qwen4-35B-A3B"
+  },
+  {
+   "id": "qwen3.8-27b",
+   "category": "text",
+   "title": "Qwen3.8-27B (dense) 4-bit, DFlash2 draft and MTP head",
+   "repos": [
+    "mlx-community/Qwen3.8-27B-4bit",
+    "z-lab/Qwen3.8-27B-DFlash2",
+    "EigenLabs/Qwen3.8-27B-MTP-bf16"
+   ],
+   "family": "qwen3_5",
+   "memory_gb": 31.0,
+   "speed": "writes about 50 to 110 tokens/s, the strongest coder of the list",
+   "rank": 2,
+   "setup": true,
+   "needs_router": true
+  },
+  {
+   "id": "qwen3.6-35b-a3b",
+   "category": "text",
+   "title": "Qwen3.6-35B-A3B (MoE, 3B active) 4-bit",
+   "repos": [
+    "mlx-community/Qwen3.6-35B-A3B-4bit"
+   ],
+   "family": "qwen3_5_moe",
+   "memory_gb": 24.0,
+   "estimated": true,
+   "speed": "fast replies and fast reading",
+   "rank": 3
+  },
+  {
+   "id": "lfm2.5-8b-a1b",
+   "category": "text",
+   "title": "LFM2.5-8B-A1B (MoE, 1B active) 4-bit",
+   "repos": [
+    "LiquidAI/LFM2.5-8B-A1B-MLX-4bit"
+   ],
+   "family": "lfm2_moe",
+   "memory_gb": 6.0,
+   "estimated": true,
+   "speed": "very fast, for small Macs and simple tasks",
+   "rank": 5
+  },
+  {
+   "id": "qwen3.5-2b",
+   "category": "text",
+   "title": "Qwen3.5-2B 4-bit",
+   "repos": [
+    "mlx-community/Qwen3.5-2B-4bit"
+   ],
+   "family": "qwen3_5",
+   "memory_gb": 2.5,
+   "estimated": true,
+   "speed": "tiny: 8 GB Macs",
+   "rank": 6
+  },
+  {
+   "id": "lfm2.5-8b-a1b-router",
+   "category": "router",
+   "title": "LFM2.5-8B-A1B 4-bit as the router",
+   "repos": [
+    "LiquidAI/LFM2.5-8B-A1B-MLX-4bit"
+   ],
+   "family": "lfm2_moe",
+   "memory_gb": 6.0,
+   "estimated": true,
+   "speed": "sorts a request in a few tens of milliseconds",
+   "rank": 1
+  },
+  {
+   "id": "kokoro",
+   "category": "voice",
+   "title": "Kokoro 82M (several voices)",
+   "repos": [
+    "mlx-community/Kokoro-82M-bf16"
+   ],
+   "memory_gb": 3.0,
+   "rank": 1
+  },
+  {
+   "id": "qwen3-asr",
+   "category": "transcription",
+   "title": "Qwen3-ASR 0.6B 8-bit",
+   "repos": [
+    "mlx-community/Qwen3-ASR-0.6B-8bit"
+   ],
+   "memory_gb": 2.0,
+   "estimated": true,
+   "rank": 1
+  },
+  {
+   "id": "flux3-klein",
+   "category": "image",
+   "title": "FLUX 3 Klein",
+   "repos": [
+    "black-forest-labs/flux-3-image-klein"
+   ],
+   "memory_gb": 16.0,
+   "speed": "1024x1024 in about 92 s",
+   "rank": 2,
+   "options": {
+    "low_memory": {
+     "memory_gb": 4.0,
+     "needs_disk_mb_s": 1500,
+     "speed": "slower: weights read from the SSD"
+    }
+   }
+  },
+  {
+   "id": "qwen-image-2.1",
+   "category": "image",
+   "title": "Qwen-Image 2.1 with the Lightning LoRA",
+   "repos": [
+    "Qwen/Qwen-Image-2.1",
+    "lightx2v/Qwen-Image-2.1-Lightning"
+   ],
+   "memory_gb": 26.0,
+   "speed": "1024x1024 in 38 to 44 s",
+   "rank": 1
+  },
+  {
+   "id": "z-image-turbo",
+   "category": "image",
+   "title": "Z-Image Turbo (9 steps)",
+   "repos": [
+    "Tongyi-MAI/Z-Image-Turbo"
+   ],
+   "memory_gb": 24.0,
+   "rank": 3
+  }
+ ]
+}

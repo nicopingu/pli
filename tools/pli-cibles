@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""tools/pli-cibles (PLI 7.6.6, Nicolas 28/11 : « réduire le temps et les tests de pose ») : ce qu'un changement demande de vérifier.
+
+  pli-cibles essais BASE [CIBLE]   les groupes d'essais de pose (pose-pli.sh) que les fichiers changés touchent, séparés par des virgules ;
+                                   « aucun » si seuls la doc, les tests ou les outils changent ; « tous » pour un fichier non classé
+  pli-cibles tests BASE [CIBLE]    les fichiers de tests à lancer : ceux changés, ceux qui importent un module changé, et le socle
+  pli-cibles explique BASE [CIBLE] chaque fichier changé avec ses groupes
+
+CIBLE vaut HEAD par défaut. La table GROUPES se lit de haut en bas : la première règle qui prend le fichier gagne. Un fichier de src/
+qu'aucune règle ne prend demande tous les essais (le doute coûte une pose complète, jamais une régression en production).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import os
+
+# PLI_RACINE : le dépôt à lire quand l outil est lancé depuis une copie (pose-pli.sh le tire du commit posé)
+ROOT = Path(os.environ.get("PLI_RACINE") or Path(__file__).resolve().parent.parent)
+
+# groupes de pose-pli.sh : service page vue prefill image garde startup https. « inkling » est retiré le 06/12/2026 :
+# Inkling n est plus servi depuis le 04/12 (Sabi-Noema est le secours exclusif de Qwen4), ses essais répondent 400.
+GROUPES: list[tuple[str, tuple[str, ...]]] = [
+    ("docs/*", ()), ("*.md", ()), ("tests/*", ()), ("tools/*", ()), ("bench/*", ()), ("benchmarks/*", ()),
+    ("src/pli/config/table.json", ("page",)),
+    ("src/pli/webui/inference.py", ("vue",)),
+    ("src/pli/webui/parent_ui.py", ("page", "vue")),
+    ("src/pli/webui/*", ("page", "startup")),
+    ("src/pli/pairing.py", ("https",)),
+    ("src/pli/ant_serve.py", ("https",)),
+    ("src/pli/gen/multi.py", ("service", "startup", "https")),
+    ("src/pli/gen/external.py", ("service", "https")),
+    ("src/pli/gen/parent.py", ("service", "vue", "image")),
+    ("src/pli/gen/garde*", ("garde",)),
+    ("src/pli/gen/recherche*", ("page",)),
+    ("src/pli/gen/h3mlx*", ("prefill",)),           # le catalogue vidéo est lu par l'essai « prefill »
+    ("src/pli/gen/fils_video*", ("prefill",)),
+    ("src/pli/gen/*image*", ("image", "garde")),
+    ("src/pli/gen/*voix*", ("vue",)), ("src/pli/gen/*audio*", ("vue",)),
+    ("src/pli/gen/*", ("image", "garde", "vue")),
+    ("src/pli/families/lfm2_moe/*", ("garde", "service")),   # l'aiguilleur juge la garde et classe
+    ("src/pli/families/qwen3_5/*", ("service", "prefill")),
+    ("src/pli/families/qwen4_exp/*", ("service", "prefill")),   # Qwen4-35B-A3B, modèle principal depuis le 05/12
+    ("src/pli/families/*", ()),                      # une famille non servie en production : ses tests suffisent
+    ("src/pli/server/ollama*", ("vue",)),
+    ("src/pli/server/*", ("service", "prefill", "garde")),
+    ("src/pli/engine/*", ("service", "prefill")), ("src/pli/kernels/*", ("service", "prefill")),
+    ("src/pli/drafters/*", ("service",)), ("src/pli/streaming/*", ("service",)),
+    ("src/pli/tasks/*", ("service",)), ("src/pli/vision/*", ("service",)),
+    ("src/pli/additions/*", ("service", "prefill")),  # réglages du moteur (déversement, points, copies)
+    ("src/pli/__init__.py", ()),                     # la version : lue par toutes les poses
+    ("src/pli/cli*.py", ("service", "startup")), ("src/pli/serve_options.py", ("service",)),
+    ("src/pli/install/*", ()), ("src/pli/update.py", ()), ("src/pli/control/*", ()), ("src/pli/bench/*", ()),
+]
+ORDER = ["service", "page", "vue", "prefill", "image", "garde", "startup", "https"]
+SOCLE = ["tests/test_pli_settings.py", "tests/test_pli_env_names.py", "tests/test_multi_startup.py", "tests/test_web_ui.py"]
+
+
+def changes(base: str, target: str) -> list[str]:
+    output = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", f"{base}..{target}"], check=True,
+                            capture_output=True, text=True).stdout
+    return [l for l in output.splitlines() if l.strip()]
+
+
+def groupes_de(path: str) -> tuple[str, ...] | None:
+    for pattern, gr in GROUPES:
+        if fnmatch.fnmatch(path, pattern):
+            return gr
+    return None if path.startswith("src/") else ()
+
+
+def tries(files: list[str]) -> str:
+    vus: set[str] = set()
+    for f in files:
+        g = groupes_de(f)
+        if g is None:
+            return "tous"
+        vus.update(g)
+    return ",".join(x for x in ORDER if x in vus) or "aucun"
+
+
+def module_de(path: str) -> str | None:
+    if not (path.startswith("src/") and path.endswith(".py")):
+        return None
+    m = path[4:-3].replace("/", ".")
+    return m[:-9] if m.endswith(".__init__") else m
+
+
+def tests(files: list[str]) -> list[str]:
+    choisis = {f for f in files if f.startswith("tests/") and Path(f).name.startswith("test_") and f.endswith(".py")
+               and (ROOT / f).is_file()}
+    modules = [m for m in map(module_de, files) if m and m != "pli"]   # pli/__init__.py : la version, lue partout
+    if any(f.startswith("src/") and not f.endswith((".py", ".json", ".md")) for f in files):
+        modules.append("pli.webui")                    # app.js, style.css : les tests de la page
+    if modules:
+        motifs = []
+        for m in modules:
+            parent, _, name = m.rpartition(".")
+            motifs.append(re.escape(m) + r"\b")
+            if parent:
+                motifs.append(r"from\s+" + re.escape(parent) + r"\s+import\s+[^\n]*\b" + re.escape(name) + r"\b")
+        rx = re.compile("|".join(motifs))
+        for t in sorted((ROOT / "tests").rglob("test_*.py")):
+            try:
+                if rx.search(t.read_text(encoding="utf-8", errors="replace")):
+                    choisis.add(str(t.relative_to(ROOT)))
+            except OSError:
+                pass
+    if any(f.startswith("src/") for f in files):
+        choisis.update(s for s in SOCLE if (ROOT / s).is_file())
+    return sorted(choisis)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[0] not in ("essais", "tests", "explique"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    files = changes(argv[1], argv[2] if len(argv) > 2 else "HEAD")
+    if argv[0] == "essais":
+        print(tries(files))
+    elif argv[0] == "tests":
+        print(" ".join(tests(files)))
+    else:
+        for f in files:
+            g = groupes_de(f)
+            print(f"{f}: {'tous (non classé)' if g is None else ','.join(g) or 'aucun'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

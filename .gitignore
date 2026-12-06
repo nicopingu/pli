@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+*.swp
+*.log
+# PLI SP1: Neural Engine libraries compiled on the machine (build.sh), not tracked
+src/pli/additions/ane/native/libpli_ane.dylib
+src/pli/additions/ane/native/libpli_rq.dylib
+# PLI (05/11/2026): the former place of these libraries (natif/, until 4.0.0), still on machines that served it
+src/pli/additions/ane/natif/libpli_ane.dylib
+src/pli/additions/ane/natif/libpli_rq.dylib
+# PLI 5.5 (renommage pli -> pli) : leur place avant le renommage, sur les machines qui servaient PLI 5.4
+src/pli/pli/ane/native/libpli_ane.dylib
+src/pli/pli/ane/native/libpli_rq.dylib
+src/pli/pli/ane/natif/libpli_ane.dylib
+src/pli/pli/ane/natif/libpli_rq.dylib

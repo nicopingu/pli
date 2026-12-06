@@ -1,0 +1,126 @@
+{
+ "version": 1,
+ "_note": "Public catalogue of the downloadable LoRA library (gen/lora_library.py). Sizes, SHA-256 (lfs.sha256), licences and revisions read from each Hugging Face page (API ?blobs=true) on 2026-11-18. Never add a LoRA that changes the apparent age (ACCEPTABLE_USE.md).",
+ "lora": {
+  "angles-flux3klein": {
+   "type": "image",
+   "base": [
+    "flux3klein"
+   ],
+   "file": "pytorch_lora_weights.safetensors",
+   "sha256": "ef3a69f012413354a68da8c9cd306b48b6b55e35a947ba5aa2f4d1b66047b20c",
+   "size": 80386192,
+   "sources": [
+    {
+     "hf": "akhaliq/flux-3-image-klein-angles-lora",
+     "revision": "41425f3e32cc0509293e9aa8d04c0c89f9a90190"
+    }
+   ],
+   "license": "other: FLUX Kommunity License (that of the base model)",
+   "license_url": "https://huggingface.co/black-forest-labs/flux-3-image-klein-base/blob/main/LICENSE.md",
+   "avis": "Trained on FLUX 3 Image Klein: the weights follow the FLUX Kommunity License of the base model. Read it before use.",
+   "acceptation": true,
+   "trigger_words": [
+    "<mva>"
+   ],
+   "description": "Camera control for FLUX 3 Image Klein: re-render a subject from another camera pose (8 azimuths, 5 elevations, optional close-up). Prompt: <mva> {azimuth} view, {elevation} shot[ close-up], e.g. \"<mva> right side view, elevated shot\".",
+   "limits": "Image-to-image LoRA, trained with a reference image: use it on POST /v1/images/edits (PLI 5.8.8) with the image to re-render; on /v1/images/generations, without a reference, it only follows the prompt. Trained on synthetic 3D renders: plain objects can be replaced."
+  },
+  "h3-turbo-v4": {
+   "type": "video",
+   "base": [
+    "h3"
+   ],
+   "file": "minimax_h3_turbo_v4_step600_ema.safetensors",
+   "sha256": "5f3a626cd72c93a8b9318d6760c510bc5092d2ab13aaba1f932c5bab07a416d3",
+   "size": 779849816,
+   "sources": [
+    {
+     "hf": "larryvrh/MiniMax-H3-Turbo-Lora",
+     "revision": "43a74557ac3f6539db8e0f2a959d03feb7a81480"
+    },
+    {
+     "magnet": "magnet:?xt=urn:btih:055a73c8fcc48539e9f7f619237e856c1a292bc9&xt=urn:btmh:1220b647685a316d8fc14482ead8bf4736f63998e7f42617293ce757077b4304e824&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2Flarryvrh%2FMiniMax-H3-Turbo-Lora%2F43a74557ac3f6539db8e0f2a959d03feb7a81480%2F"
+    }
+   ],
+   "license": "apache-2.0",
+   "license_url": "https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora",
+   "avis": "The LoRA is Apache-2.0, but it applies to MiniMax-H3, which has its own licence (MiniMax H3 Community License, territories excluded: see docs/usage-expert.md, section 8).",
+   "defaults": {
+    "passes": 6
+   },
+   "description": "Few-step audio and video generation for MiniMax-H3 (4 to 8 steps, 6 to 8 look best; strength 1.0, scheduler simple). The EMA step 600 file is the one the author recommends.",
+   "limits": "At 4 steps with large, fast motion v4 can smear; use 6 to 8 steps."
+  },
+  "h3-turbo-4step": {
+   "type": "video",
+   "base": [
+    "h3"
+   ],
+   "file": "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",
+   "sha256": "97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b",
+   "size": 1383677808,
+   "sources": [
+    {
+     "hf": "lightx2v/Minimax-h3-Turbo",
+     "revision": "c2bf13b837e33bd851b370285fc7db99482d2ab2"
+    }
+   ],
+   "license": "other: MiniMax H3 Community License Agreement",
+   "license_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/LICENSE",
+   "avis": "MiniMax H3 Community License: its Applicable Territory is the world excluding the European Union, the United Kingdom, the Republic of Korea and the United States. It does not authorize use from these countries.",
+   "acceptation": true,
+   "defaults": {
+    "passes": 4,
+    "size": "512x512",
+    "seconds": 2
+   },
+   "description": "LightX2V Turbo distillation of MiniMax-H3 in 4 steps (v1.3, 768p, BF16, diffusers key layout). The production LoRA \"turbo\" is the 8-step v1.1 of the same repository.",
+   "limits": "A first-and-last-frame (fl2v) variant: the repository does not say how it behaves in text-to-video."
+  },
+  "h3-realism-people": {
+   "type": "video",
+   "base": [
+    "h3"
+   ],
+   "file": "h3-realism-people-t2v-i2v-r2v.safetensors",
+   "sha256": "acc529601d2da117fb81179e76c56e488a3beab1171659d305f04fa3655b787e",
+   "size": 131229656,
+   "sources": [
+    {
+     "hf": "fal/MiniMax-H3-Realism-People-LoRA",
+     "revision": "039cc8579d7aa357a882d7f4111b25da4f72dccc"
+    }
+   ],
+   "license": "other: MiniMax H3 Community License (that of the base model)",
+   "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+   "avis": "MiniMax H3 Community License: its Applicable Territory is the world excluding the European Union, the United Kingdom, the Republic of Korea and the United States. It does not authorize use from these countries.",
+   "acceptation": true,
+   "trigger_words": [
+    "r34l1sm"
+   ],
+   "description": "Realistic people for MiniMax-H3: faces in close-up, skin texture, film lighting, handheld camera (rank 32, 1500 steps). Start the prompt with the trigger word; strength 1.0, or 0.6 to 0.8 for a lighter touch."
+  },
+  "h3-image-2step": {
+   "type": "video",
+   "base": [
+    "h3"
+   ],
+   "file": "student_lora.safetensors",
+   "sha256": "947a6ce531ddf63e98f5a429925afa148e0a1defc7fd1467d03b6a3ba6b3c958",
+   "size": 167038912,
+   "sources": [
+    {
+     "hf": "akhaliq/p-h3-image-2step-lora",
+     "revision": "67fdbe6975987c8942e81e8880cc0122312df215"
+    }
+   ],
+   "license": "none declared",
+   "license_url": "https://huggingface.co/akhaliq/p-h3-image-2step-lora",
+   "avis": "The page declares no licence and has no model card: the right to use these weights is not stated. Ask the author, and read the licence of MiniMax-H3 as well.",
+   "acceptation": true,
+   "description": "A rank 32 \"student\" LoRA on the 50 transformer blocks of an H3-sized model (hidden size 5376), published as a 2-step distillation for H3 image generation. The page gives nothing more.",
+   "limits": "Not usable in PLI today: tools/pli-lora-natif and pli-lora-fusion refuse it (416 keys named lora_A.student.weight / lora_B.student.weight are not recognised, and the file has no alpha in its metadata). No model card: what it was trained for is not documented."
+  }
+ }
+}

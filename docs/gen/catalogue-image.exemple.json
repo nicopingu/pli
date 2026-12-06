@@ -1,0 +1,147 @@
+{
+  "_note": "Example: replace /chemin/pli with your directory (absolute paths). tools/pli-profil writes these files with the machine's paths (templates/launch-profiles).",
+  "default": "qwen21",
+  "models": {
+    "qwen21": {
+      "class": "qwen21",
+      "memory_gb": 26,
+      "path": "/chemin/pli/modeles-image/Qwen-Image-2.1-mflux-8bit",
+      "scheduler": "linear",
+      "steps": 40,
+      "edit_steps": 20,
+      "edit_guidance": 1.0,
+      "guidance": 4.0,
+      "size": "1024x1024",
+      "cache_limit_gb": 4,
+      "release_encoder": true,
+      "low_ram": false,
+      "targets": [
+        {
+          "source": "img_in",
+          "model": "img_in"
+        },
+        {
+          "source": "proj_out",
+          "model": "proj_out"
+        },
+        {
+          "source": "norm_out.linear",
+          "model": "norm_out.linear"
+        },
+        {
+          "source": "txt_in.in_layer",
+          "model": "txt_in.in_layer"
+        },
+        {
+          "source": "txt_in.out_layer",
+          "model": "txt_in.out_layer"
+        }
+      ]
+    },
+    "qwen2512": {
+      "class": "qwen2512",
+      "memory_gb": 34,
+      "path": "/chemin/pli/modeles-image/qwen-image-2512-mflux-q6",
+      "scheduler": "linear",
+      "steps": 30,
+      "guidance": 4.0,
+      "size": "1024x1024",
+      "cache_limit_gb": 4,
+      "release_encoder": true,
+      "low_ram": false
+    },
+    "flux3klein": {
+      "class": "flux3klein",
+      "memory_gb": 16,
+      "stream_disk": false,
+      "stream_depth": 2,
+      "stream_memory_gb": 4,
+      "path": "/chemin/pli/modeles-image/flux-3-image-klein",
+      "scheduler": "linear",
+      "steps": 16,
+      "size": "1024x1024",
+      "cache_limit_gb": 4,
+      "release_encoder": true,
+      "low_ram": false
+    },
+    "krea2": {
+      "class": "krea2",
+      "memory_gb": 29,
+      "path": "/chemin/pli/modeles-image/Krea-2-Turbo",
+      "quantize": 8,
+      "scheduler": "er_sde",
+      "steps": 8,
+      "guidance": 1.0,
+      "size": "1024x1024",
+      "cache_limit_gb": 4,
+      "release_encoder": true,
+      "low_ram": false
+    },
+    "h3image": {
+      "class": "h3image",
+      "memory_gb": 17,
+      "path": "/chemin/pli/modeles-image/h3-image-mlx-4bit",
+      "paquet": "/chemin/pli/venvs/h3img/lib/python3.12/site-packages/minimax_h3_mlx",
+      "scheduler": "pdd",
+      "steps": 6,
+      "surface_min": 4194304,
+      "size": "1024x1024",
+      "cache_limit_gb": 4
+    }
+  },
+  "lora": {
+    "outpaint-flux3klein": {
+      "_note": "ausboss FLUX 3 Image Klein Outpaint LoRA (FLUX Kommunity License): pad the picture with #808080, send it to POST /v1/images/edits, prompt starting with its instruction",
+      "path": "/chemin/pli/lora/flux-3-image-klein-outpaint.safetensors",
+      "base": [
+        "flux3klein"
+      ],
+      "force": 1.5,
+      "edit_only": true
+    },
+    "lightning-v1": {
+      "path": "/chemin/pli/lora/lightning-v1.safetensors",
+      "base": [
+        "qwen21"
+      ],
+      "force": 1.0,
+      "scheduler": "lightning1",
+      "steps": 4,
+      "guidance": 1.0
+    },
+    "lightning-v2rl": {
+      "path": "/chemin/pli/lora/lightning-v2rl-r64.safetensors",
+      "base": [
+        "qwen21"
+      ],
+      "force": 1.0,
+      "scheduler": "lightning2",
+      "steps": 4,
+      "guidance": 1.0
+    },
+    "style-qwen2512": {
+      "path": "/chemin/pli/lora/style-qwen2512.safetensors",
+      "base": [
+        "qwen2512"
+      ],
+      "force": 1.0,
+      "targets": [
+        {
+          "source": "img_mod.1",
+          "model": "img_mod_linear"
+        },
+        {
+          "source": "txt_mod.1",
+          "model": "txt_mod_linear"
+        }
+      ]
+    },
+    "style-krea2": {
+      "path": "/chemin/pli/lora/style-krea2.safetensors",
+      "base": [
+        "krea2"
+      ],
+      "force": 1.0
+    }
+  }
+}

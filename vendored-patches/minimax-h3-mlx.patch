@@ -1,0 +1,230 @@
+--- a/dit.py
++++ b/dit.py
+@@ -388,11 +388,29 @@
+         #    carry tag -1 and must not index backwards. They never reach the outputs.
+         adaln_indices = timestep_indices * MODALITY_NUM + mx.maximum(token_tags, 0)
+ 
+-        for i, block in enumerate(self.blocks):
+-            modulation = (
+-                modulation_cache.get(i) if modulation_cache is not None else block.adaln_proj(temb)
+-            )
+-            x = block(x, modulation, adaln_indices, rotary, mask)
++        # PLI 7.6.7 (couches.py): blocks skipped (--layers) and the core run every N calls (--core-reuse)
++        # (plain attributes set with object.__setattr__: an mx.array set on an nn.Module would become a parameter)
++        actifs = self.__dict__.get("_pli_actifs")
++        core = self.__dict__.get("_pli_core") or {"intervalle": 1}
++        intervalle = int(core["intervalle"])
++        res = core.get("res")
++        evaluer = intervalle <= 1 or res is None or core["n"] % intervalle == 0 or core.get("dernier", False)
++        if evaluer:
++            entree = x
++            for i, block in enumerate(self.blocks):
++                if actifs is not None and i not in actifs:
++                    continue
++                modulation = (
++                    modulation_cache.get(i) if modulation_cache is not None else block.adaln_proj(temb)
++                )
++                x = block(x, modulation, adaln_indices, rotary, mask)
++            if intervalle > 1:
++                core["res"] = x - entree
++                mx.eval(x, core["res"])
++        else:
++            x = x + res
++        if intervalle > 1:
++            core["n"] += 1
+ 
+         # 4. Both heads run over every row, then each modality's rows are selected.
+         x = self.final_layer.norm_out(x, temb, timestep_indices)
+--- a/load.py
++++ b/load.py
+@@ -60,6 +60,7 @@
+     dtype: mx.Dtype | None = None,
+     strict: bool = True,
+     verbose: bool = False,
++    stream: bool = False,
+ ) -> MiniMaxH3DiT:
+     """Load the 33B DiT from a released ``FL2VA/transformer`` (or ``Ref2VA/transformer``) directory.
+ 
+@@ -69,6 +70,8 @@
+             mixed float32/bfloat16 split, which is what the reference runs.
+         strict: raise if the checkpoint and the module tree disagree on any key.
+         verbose: print per-shard progress.
++        stream: PLI 7.6, the blocks' weights are not read (``flux_ssd.activer`` reads them on demand, one block at a
++            time); only the small parts of the DiT are loaded and evaluated.
+ 
+     Returns:
+         A parameter-loaded :class:`MiniMaxH3DiT`.
+@@ -93,12 +96,14 @@
+                 group_size=recipe["group_size"],
+                 quantize_adaln=recipe.get("quantize_adaln", False),
+                 adaln_bits=recipe.get("adaln_bits") or 8,
++                # PLI 7.6.7: per-layer widths of a mixed build (tools/h3mlx-gptq assembler --huit)
++                overrides={k: int(v) for k, v in (recipe.get("overrides") or {}).items()},
+             ),
+         )
+         if verbose:
+             print(f"  quantized structure: {recipe['bits']}-bit, group {recipe['group_size']}")
+ 
+-    expected = {key for key, _ in tree_flatten(model.parameters())}
++    expected = {key for key, _ in tree_flatten(model.parameters()) if not (stream and key.startswith("blocks."))}
+     weights: dict[str, mx.array] = {}
+     unexpected: list[str] = []
+ 
+@@ -106,7 +111,7 @@
+         started = time.perf_counter()
+         loaded = mx.load(str(shard))
+         for key, tensor in loaded.items():
+-            if key in SKIP_KEYS:
++            if key in SKIP_KEYS or (stream and key.startswith("blocks.")):
+                 continue
+             if key not in expected:
+                 unexpected.append(key)
+@@ -136,7 +141,10 @@
+         )
+ 
+     model.update(tree_unflatten(list(weights.items())))
+-    mx.eval(model.parameters())
++    if stream:                                   # the blocks stay lazy until flux_ssd.activer drops them
++        mx.eval([v for k, v in tree_flatten(model.parameters()) if not k.startswith("blocks.")])
++    else:
++        mx.eval(model.parameters())
+     return model
+ 
+ 
+--- a/media.py
++++ b/media.py
+@@ -46,6 +46,9 @@
+     Raises if ``ffmpeg`` is not on PATH; use :func:`save_frames` in that case.
+     """
+     ffmpeg = shutil.which("ffmpeg")
++    if ffmpeg is None:                  # PLI 7.6: a launchd or bench PATH without Homebrew's
++        import os
++        ffmpeg = next((f for f in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(f, os.X_OK)), None)
+     if ffmpeg is None:
+         raise RuntimeError("ffmpeg not found on PATH; use save_frames() instead.")
+ 
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -221,6 +221,10 @@
+         width: int | None = None,
+         drop_adaln: bool = True,
+         verbose: bool = True,
++        noise: str = "mlx",
++        reuse: int = 1,
++        layers: int | None = None,
++        core_reuse: int = 1,
+     ) -> GenerationResult:
+         """Generate a clip.
+ 
+@@ -279,13 +283,24 @@
+                 condition_rows, KEYFRAME_NOISE_AUG, condition_noise
+             )
+ 
+-        latents = mx.random.normal(
+-            (1, self.video_vae.config.latent_channels, num_latent_frames, latent_height, latent_width)
+-        ).astype(mx.float32)
++        if noise == "h3c":
++            # PLI 7.6.6: h3.c's starting noise (rng_h3c), one generator per modality: a seed gives h3.c's clip
++            from .rng_h3c import audio_noise, video_noise
++
++            latents = mx.array(video_noise(seed, self.video_vae.config.latent_channels, num_latent_frames,
++                                           latent_height, latent_width))
++            audio_rows = mx.array(audio_noise(seed, self.audio_vae.config.latent_channels, num_audio_latents,
++                                              AUDIO_CHANNELS))
++        else:
++            latents = mx.random.normal(
++                (1, self.video_vae.config.latent_channels, num_latent_frames, latent_height, latent_width)
++            ).astype(mx.float32)
++            audio_rows = None
+         video_rows = patchify_video_latents(latents, patch_size)
+-        audio_rows = mx.random.normal(
+-            (num_audio_latents * AUDIO_CHANNELS, self.audio_vae.config.latent_channels)
+-        ).astype(mx.float32)
++        if audio_rows is None:
++            audio_rows = mx.random.normal(
++                (num_audio_latents * AUDIO_CHANNELS, self.audio_vae.config.latent_channels)
++            ).astype(mx.float32)
+         if condition_rows is not None:
+             video_rows = mx.concatenate([condition_rows, video_rows])
+ 
+@@ -293,6 +308,25 @@
+         video_sched, audio_sched = self._build_schedules(num_inference_steps)
+         timestep_table, plan = self._row_timestep_plan(layout, video_sched.timesteps, audio_sched.timesteps)
+         self._ensure_cache(timestep_table, drop_adaln, verbose)
++        # PLI 7.6.7 : --layers et --core-reuse de h3.c (couches.py)
++        from . import couches as _couches
++
++        if int(core_reuse) > 1 and int(reuse) > 1:
++            raise ValueError("--reuse and --core-reuse are exclusive (as in h3.c)")
++        if not 1 <= int(core_reuse) <= _couches.CORE_REUSE_MAX:
++            raise ValueError(f"--core-reuse {core_reuse}: 1 to {_couches.CORE_REUSE_MAX}")
++        core = {"intervalle": int(core_reuse), "res": None, "n": 0, "dernier": False}
++        object.__setattr__(self.dit, "_pli_core", core)
++        actifs = _couches.choisir(self._cache, int(layers)) if layers else None
++        object.__setattr__(self.dit, "_pli_actifs", actifs)
++        self.actifs = sorted(actifs) if actifs is not None else None
++        if actifs is not None:
++            if getattr(self.dit, "_flux_ssd", None):
++                from . import flux_ssd as _flux
++
++                _flux.garder(self.dit, actifs)
++            else:
++                _couches.alleger(self.dit, actifs)
+ 
+         n_cond_v = layout.num_condition_video_rows
+         n_cond_a = layout.num_condition_audio_rows
+@@ -301,8 +335,36 @@
+         # 6. Denoise. One forward per step; only generated rows are written back, so the
+         #    conditioning anchors survive without any masking.
+         step_times = []
++        # PLI 7.6.6 : réutilisation du débruiteur comme h3.c (--reuse) : DiT évalué aux pas choisis, vitesse prolongée
++        # ailleurs (reuse.py)
++        from . import reuse as _reuse
++
++        evalue = _reuse.selection(len(video_sched.timesteps), int(reuse))
++        sig_v = [float(x) for x in video_sched.sigmas.tolist()]
++        sig_a = [float(x) for x in audio_sched.sigmas.tolist()]
++        memo: list[tuple[int, mx.array, mx.array]] = []      # (pas, vitesse vidéo, vitesse audio) des deux dernières évaluations
+         for i, t in enumerate(video_sched.timesteps.tolist()):
+             started = time.perf_counter()
++            if not evalue[i] and memo:
++                j, vv, va = memo[-1]
++                av = memo[-2] if len(memo) > 1 else None
++                rv = _reuse.rapport(sig_v[i], sig_v[j], sig_v[av[0]] if av else None)
++                ra = _reuse.rapport(sig_a[i], sig_a[j], sig_a[av[0]] if av else None)
++                vitesse_v = _reuse.prolonger(vv, av[1] if av else None, rv)
++                vitesse_a = _reuse.prolonger(va, av[2] if av else None, ra)
++                stepped_video = video_sched.step(vitesse_v, float(t), video_rows[n_cond_v:])
++                stepped_audio = audio_sched.step(vitesse_a, float(audio_sched.timesteps[i].item()),
++                                                 audio_rows[n_cond_a:])
++                video_rows = (
++                    mx.concatenate([video_rows[:n_cond_v], stepped_video]) if n_cond_v else stepped_video
++                )
++                audio_rows = (
++                    mx.concatenate([audio_rows[:n_cond_a], stepped_audio]) if n_cond_a else stepped_audio
++                )
++                mx.eval(video_rows, audio_rows)
++                step_times.append(time.perf_counter() - started)
++                continue
++            core["dernier"] = i == len(video_sched.timesteps) - 1
+             video_pred, audio_pred = self.dit(
+                 video_rows[None].astype(mx.bfloat16),
+                 audio_rows[None].astype(mx.bfloat16),
+@@ -319,11 +381,13 @@
+             # Rebind rather than assign into a slice: the stepped result is a lazy graph reading the
+             # very rows it would overwrite, and with conditioning rows present the two halves must
+             # stay distinct. Concatenating is unambiguous and costs nothing next to the forward.
+-            stepped_video = video_sched.step(
+-                video_pred[0, n_cond_v:].astype(mx.float32), float(t), video_rows[n_cond_v:]
+-            )
++            vitesse_v = video_pred[0, n_cond_v:].astype(mx.float32)
++            vitesse_a = audio_pred[0, n_cond_a:].astype(mx.float32)
++            if int(reuse) > 1:
++                memo = (memo + [(i, vitesse_v, vitesse_a)])[-2:]
++            stepped_video = video_sched.step(vitesse_v, float(t), video_rows[n_cond_v:])
+             stepped_audio = audio_sched.step(
+-                audio_pred[0, n_cond_a:].astype(mx.float32),
++                vitesse_a,
+                 float(audio_sched.timesteps[i].item()),
+                 audio_rows[n_cond_a:],
+             )

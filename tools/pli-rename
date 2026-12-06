@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""pli-rename: rename French internal names (functions, classes, methods, modules) to English, without
+changing behaviour. Replayable on any branch: run it on the branch, then run the tests.
+
+    tools/pli-rename check  [--map tools/rename-map.json]   conflicts, keywords, builtins; nothing written
+    tools/pli-rename apply  [--map tools/rename-map.json]   rewrite files, git mv the modules, write shims
+    tools/pli-rename keys   [--keys tools/keys-map.json]    configuration keys and event fields (step d)
+
+How it works
+  - Python files are rewritten token by token: a NAME token listed in "names" is replaced, except
+      * a keyword argument whose callee is not a PLI function or class taking that parameter
+        (dict(...), json, subprocess, a **kwargs collector such as events.ev keep their keys);
+      * a name right after "garde." or "Garde." (gen/guard.py does not move; a map with "guard_frozen": false
+        renames them too, PLI 7.8.0: Nicolas 05/12 « la garde peut passer en full english »), and the names listed
+        in "protect" for a file.
+  - Strings are changed only where they name code: 2nd argument of getattr/setattr/hasattr/delattr
+    and monkeypatch.setattr, dotted paths "pli.x.y" (mock.patch, -m, catalogs) and file paths
+    "pli/gen/x.py"; JSON keys and messages never change.
+  - Files listed in "exclude" are not touched (gen/guard.py).
+  - Modules listed in "modules" are moved with git mv; when "shim" is true for a module, a file with
+    the old name stays one version and runs or re-exports the new one.
+"""
+from __future__ import annotations
+
+import argparse, ast, builtins, io, json, keyword, os, re, subprocess, sys, tokenize
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+PY_DIRS = ("src", "tests", "tools", "bench")
+TEXT_EXT = (".toml", ".json", ".sh", ".md", ".txt", ".cfg", ".ini", ".yaml", ".yml", ".html", ".js", ".css")
+NO_TEXT = ("CHANGELOG.md", "PLAN-PLI6.md", "PLAN-PLI7.md", "THIRD_PARTY_NOTICES.md", "VENDORED.json", "rename-map.json")
+CODE_STR_FUNCS = {"getattr", "setattr", "hasattr", "delattr"}
+
+
+def load_map(path: str) -> dict:
+    m = json.load(open(path))
+    m.setdefault("names", {}); m.setdefault("modules", {}); m.setdefault("exclude", []); m.setdefault("protect", {}); m.setdefault("post", {})
+    return m
+
+
+def is_python(path: str) -> bool:
+    if path.endswith(".py"):
+        return True
+    if "." in os.path.basename(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            first = f.readline()
+        return first.startswith(b"#!") and b"python" in first
+    except OSError:
+        return False
+
+
+SKIP_PARTS = {"__pycache__", ".git", "omlx", "vendor", "readme-images", "vendored-patches", "LICENSES", "node_modules"}
+
+
+def files(root: str) -> tuple[list[str], list[str]]:
+    py, text = [], []
+    for base, ds, fs in os.walk(root):
+        ds[:] = [d for d in ds if d not in SKIP_PARTS and not d.startswith(".")]
+        for f in fs:
+            p = os.path.relpath(os.path.join(base, f), root)
+            top = p.split(os.sep)[0]
+            if top in PY_DIRS and is_python(os.path.join(root, p)):
+                py.append(p)
+            elif p.endswith(TEXT_EXT) and os.path.basename(p) not in NO_TEXT:
+                text.append(p)
+    return sorted(py), sorted(text)
+
+
+class Callables:
+    """Parameters of every PLI function and class, by (old) name: a keyword argument is renamed only when the
+    callee takes it by name."""
+
+    def __init__(self) -> None:
+        self.params: dict[str, set[str]] = {}
+        self.varkw: dict[str, bool] = {}
+        self.all_params: set[str] = set()
+
+    def add(self, tree: ast.AST) -> None:
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                a = n.args
+                ps = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+                self.params.setdefault(n.name, set()).update(ps)
+                self.all_params |= ps
+                self.varkw[n.name] = self.varkw.get(n.name, False) or a.kwarg is not None
+            elif isinstance(n, ast.ClassDef):
+                ps = set()
+                for b in n.body:
+                    if isinstance(b, ast.AnnAssign) and isinstance(b.target, ast.Name):
+                        ps.add(b.target.id)
+                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and b.name in ("__init__", "__new__"):
+                        ps |= {x.arg for x in b.args.args + b.args.kwonlyargs}
+                self.params.setdefault(n.name, set()).update(ps)
+                self.all_params |= ps
+
+
+def callee_name(f: ast.AST) -> str | None:
+    if isinstance(f, ast.Name):
+        return f.id
+    if isinstance(f, ast.Attribute):
+        return f.attr
+    return None
+
+
+def _charpos(src: str):
+    """AST columns are UTF-8 byte offsets, tokenize columns are characters: (line, byte col) -> (line, char col)."""
+    lines = src.splitlines(keepends=True)
+
+    def conv(lineno: int, col: int) -> tuple[int, int]:
+        line = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
+        if line.isascii():
+            return (lineno, col)
+        return (lineno, len(line.encode("utf-8")[:col].decode("utf-8", "replace")))
+    return conv
+
+
+def plan_file(src: str, names: dict[str, str], calls: Callables, protect: set[str]):
+    """Positions (line, col) of NAME tokens to keep, and string constants to rewrite {(line, col): new}."""
+    tree = ast.parse(src)
+    conv = _charpos(src)
+    keep: set[tuple[int, int]] = set()
+    strings: dict[tuple[int, int], str] = {}
+    inserts: list[tuple[int, int, str]] = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            f = callee_name(n.func)
+            for kw in n.keywords:
+                if kw.arg in names:
+                    if f in protect or (f or "").startswith("assert"):
+                        renamed = False                     # a call into gen/guard.py, or unittest's assert*(places=...)
+                    elif f in ("format", "format_map"):
+                        renamed = False                     # str.format(journal=...): the template's {journal} stays
+                    elif f in ("Namespace", "SimpleNamespace", "namedtuple"):
+                        renamed = True                      # attributes, read as obj.name: renamed with them
+                    elif f == "dict":
+                        renamed = kw.arg in calls.all_params   # **dict(...) into a PLI function; else keys stay
+                    elif f is not None and f in calls.params:
+                        if kw.arg in calls.params[f]:
+                            renamed = True
+                        elif calls.varkw.get(f):
+                            renamed = False                 # a **kwargs collector (events.ev): its keys stay
+                        else:
+                            renamed = kw.arg in calls.all_params   # a factory returned by f (pytest fixture)
+                    else:
+                        renamed = kw.arg in calls.all_params       # unknown callee: a PLI parameter by that name
+                    if not renamed:
+                        keep.add(conv(kw.lineno, kw.col_offset))
+            if f == "add_argument" and n.args and isinstance(n.args[0], ast.Constant) \
+                    and isinstance(n.args[0].value, str) and not n.args[0].value.startswith("-"):
+                if n.args[0].value in names and n.args[0].value not in protect:   # positional: its name is the dest
+                    strings[conv(n.args[0].lineno, n.args[0].col_offset)] = names[n.args[0].value]
+            elif f == "add_argument":
+                dest = next((k for k in n.keywords if k.arg == "dest"), None)
+                if dest is not None:
+                    if isinstance(dest.value, ast.Constant) and dest.value.value in names:
+                        strings[conv(dest.value.lineno, dest.value.col_offset)] = names[dest.value.value]
+                else:
+                    longs = [a for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                             and a.value.startswith("--")]
+                    if longs:
+                        d = longs[0].value[2:].replace("-", "_")
+                        if d in names and d not in protect:
+                            last = n.args[-1]
+                            inserts.append((*conv(last.end_lineno, last.end_col_offset), f", dest={names[d]!r}"))
+            code_arg = None
+            if f in CODE_STR_FUNCS and len(n.args) >= 2:
+                code_arg = n.args[1]
+            if isinstance(code_arg, ast.Constant) and isinstance(code_arg.value, str) and code_arg.value in names:
+                strings[conv(code_arg.lineno, code_arg.col_offset)] = names[code_arg.value]
+        if isinstance(n, ast.Call) and callee_name(n.func) == "parametrize" and n.args:
+            a0 = n.args[0]
+            items = [a0] if isinstance(a0, ast.Constant) else list(getattr(a0, "elts", []))
+            for e in items:
+                if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                    v = re.sub(r"[A-Za-z_][A-Za-z0-9_]*", lambda x: x.group(0) if x.group(0) in protect
+                               else names.get(x.group(0), x.group(0)), e.value)
+                    if v != e.value:
+                        strings[conv(e.lineno, e.col_offset)] = v
+        # class names compared as text: type(exc).__name__ == "Annulee", name in ("ErreurClient", ...)
+        if isinstance(n, ast.Compare) and all(isinstance(o, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for o in n.ops):
+            for c in n.comparators:
+                for e in ([c] if isinstance(c, ast.Constant) else list(getattr(c, "elts", []))):
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value[:1].isupper() \
+                            and e.value in names and e.value not in protect:
+                        strings[conv(e.lineno, e.col_offset)] = names[e.value]
+        # string annotations (forward references): "Famille" -> "Family"
+        anns = []
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            al = n.args
+            for x in al.posonlyargs + al.args + al.kwonlyargs + [al.vararg, al.kwarg]:
+                if x is not None and x.annotation is not None:
+                    anns.append(x.annotation)
+            if n.returns is not None:
+                anns.append(n.returns)
+        if isinstance(n, ast.AnnAssign):
+            anns.append(n.annotation)
+        for an in anns:
+            for e in ast.walk(an):
+                if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                    v = re.sub(r"[A-Za-z_][A-Za-z0-9_]*", lambda x: x.group(0) if x.group(0) in protect
+                               else names.get(x.group(0), x.group(0)), e.value)
+                    if v != e.value:
+                        strings[conv(e.lineno, e.col_offset)] = v
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("__all__", "__slots__") for t in n.targets) \
+                and isinstance(n.value, (ast.List, ast.Tuple)):
+            for e in n.value.elts:
+                if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value in names:
+                    strings[conv(e.lineno, e.col_offset)] = names[e.value]
+    return tree, keep, strings, inserts
+
+
+def rewrite_dotted(s: str, mods: dict[str, str], names: dict[str, str]) -> str:
+    """'pli.gen.child_image.load_catalog' -> 'pli.gen.child_image.load_catalog'; file paths too."""
+    def dotted(m: re.Match) -> str:
+        parts = m.group(0).split(".")
+        for i in range(len(parts), 0, -1):
+            head = ".".join(parts[:i])
+            if head in mods:
+                return ".".join(mods[head].split(".") + [names.get(p, p) for p in parts[i:]])
+        return m.group(0)
+    s = re.sub(r"\bpli(?:\.[A-Za-z_][A-Za-z0-9_]*)+", dotted, s)
+
+    def from_import(m: re.Match) -> str:
+        mod = m.group(1)
+        sub = [x.strip() for x in m.group(2).split(",")]
+        return f"from {mod} import " + ", ".join(
+            mods.get(f"{mod}.{x}", f"{mod}.{x}").rsplit(".", 1)[1] if f"{mod}.{x}" in mods else names.get(x, x) for x in sub)
+    s = re.sub(r"from (pli(?:\.[A-Za-z_][A-Za-z0-9_]*)*) import ([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)", from_import, s)
+    for old, new in mods.items():
+        po, pn = old.replace(".", "/"), new.replace(".", "/")
+        s = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(po) + r"\.py\b", pn + ".py", s)
+        if "/" in po:
+            rel_o, rel_n = po.split("/", 1)[1], pn.split("/", 1)[1]
+            if "/" in rel_o:
+                s = re.sub(r"(?<![A-Za-z0-9_/])" + re.escape(rel_o) + r"\.py\b", rel_n + ".py", s)
+        bo, bn = po.rsplit("/", 1)[-1], pn.rsplit("/", 1)[-1]
+        if bo != "__init__":
+            s = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(bo) + r"\.py\b", bn + ".py", s)     # a file name alone
+    return s
+
+
+def rewrite_py(path: str, src: str, m: dict, calls: Callables, mods: dict[str, str]) -> str:
+    names: dict[str, str] = m["names"]
+    protect = set(m["protect"].get(path, []))
+    tree, keep, strings, inserts = plan_file(src, names, calls, protect)
+    starts = [0]
+    for line in src.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    off = lambda rc: starts[rc[0] - 1] + rc[1]
+    edits = []
+    prev: list[tokenize.TokenInfo] = []
+    for t in tokenize.generate_tokens(io.StringIO(src).readline):
+        s = t.string
+        if t.type == tokenize.NAME and s in names and t.start not in keep and s not in protect:
+            after_guard = (m.get("guard_frozen", True) and len(prev) >= 2 and prev[-1].string == "."
+                           and prev[-2].string in ("garde", "Guard"))
+            if not after_guard:
+                edits.append((off(t.start), off(t.end), names[s]))
+        elif t.type == tokenize.COMMENT:
+            n = rewrite_dotted(s, mods, names)
+            if n != s:
+                edits.append((off(t.start), off(t.end), n))
+        elif t.type == tokenize.STRING:
+            if t.start in strings:
+                q = re.match(r"^[rbuRBU]*('|\")", s)
+                n = s[:q.end()] + strings[t.start] + s[len(s) - 1:]
+            else:
+                n = rewrite_dotted(s, mods, names)
+            if n != s:
+                edits.append((off(t.start), off(t.end), n))
+        if t.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+            prev = (prev + [t])[-2:]
+    for r, c, text in inserts:
+        edits.append((off((r, c)), off((r, c)), text))
+    out = src
+    for a, b, n in sorted(edits, reverse=True):
+        out = out[:a] + n + out[b:]
+    return out
+
+
+def scopes(tree: ast.AST):
+    """(label, bare names, self attributes) per scope: module, each function, each class (self.x and methods)."""
+    out = []
+
+    def bare(node, label):
+        names, stack = set(), list(ast.iter_child_nodes(node))
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.Name):
+                names.add(n.id)
+            elif isinstance(n, ast.arg):
+                names.add(n.arg)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    names.add((a.asname or a.name).split(".")[0])
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(n.name)
+                if not isinstance(n, ast.ClassDef):
+                    names |= {d.id for d in n.decorator_list if isinstance(d, ast.Name)}
+                    names |= {a.arg for a in n.args.args + n.args.kwonlyargs + n.args.posonlyargs}
+                continue
+            if isinstance(n, ast.Lambda):
+                continue
+            stack.extend(ast.iter_child_nodes(n))
+        out.append((label, names, set()))
+
+    bare(tree, "module")
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            bare(n, f"def {getattr(n, 'name', 'lambda')}:{n.lineno}")
+        if isinstance(n, ast.ClassDef):
+            attrs = {b.name for b in n.body if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            attrs |= {b.target.id for b in n.body if isinstance(b, ast.AnnAssign) and isinstance(b.target, ast.Name)}
+            for x in ast.walk(n):
+                if isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name) and x.value.id in ("self", "cls"):
+                    attrs.add(x.attr)
+            out.append((f"class {n.name}:{n.lineno}", set(), attrs))
+    return out
+
+
+def check(m: dict, root: str) -> int:
+    names = m["names"]
+    bad = 0
+    for o, n in names.items():
+        if keyword.iskeyword(n) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n):
+            print(f"KEYWORD/INVALID {o} -> {n}"); bad += 1
+        elif hasattr(builtins, n) and n not in ("license", "copyright", "credits"):   # site's helpers, never called
+            print(f"BUILTIN {o} -> {n}"); bad += 1
+    py, _ = files(root)
+    excl = set(m["exclude"])
+    for p in py:
+        if p in excl:
+            continue
+        try:
+            tree = ast.parse(open(os.path.join(root, p)).read())
+        except (SyntaxError, UnicodeDecodeError) as e:
+            print(f"UNREADABLE {p}: {e}"); bad += 1
+            continue
+        prot = set(m["protect"].get(p, []))
+        for label, bare, attrs in scopes(tree):
+            for kind, present in (("name", bare), ("attr", attrs)):
+                olds = (present & set(names)) - prot
+                news: dict[str, list[str]] = {}
+                for o in olds:
+                    news.setdefault(names[o], []).append(o)
+                for n, os_ in news.items():
+                    if len(os_) > 1:
+                        print(f"MERGE {p} {label} {kind}: {sorted(os_)} -> {n}"); bad += 1
+                    if n in present and (n not in names or n in prot):
+                        print(f"CLASH {p} {label} {kind}: {os_[0]} -> {n}"); bad += 1
+    return bad
+
+
+def shim_text(old_mod: str, new_mod: str) -> str:
+    new_file = new_mod.rsplit(".", 1)[1] + ".py"
+    return (f'"""Old name of {new_mod}, kept one version (PLI 7.7) for catalogs and scripts that still name it."""\n'
+            "import os, runpy, sys\n\n"
+            "if __name__ == \"__main__\":\n"
+            "    if __package__:\n"
+            f"        runpy.run_module(\"{new_mod}\", run_name=\"__main__\", alter_sys=True)\n"
+            "    else:\n"
+            f"        runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"{new_file}\"), run_name=\"__main__\")\n"
+            "else:\n"
+            f"    from {new_mod} import *  # noqa: F401,F403\n")
+
+
+def apply(m: dict, root: str) -> None:
+    names = m["names"]
+    mods = {k: v["to"] if isinstance(v, dict) else v for k, v in m["modules"].items()}
+    py, text = files(root)
+    excl = set(m["exclude"])
+    calls = Callables()
+    for p in py:
+        try:
+            calls.add(ast.parse(open(os.path.join(root, p)).read()))
+        except SyntaxError:
+            pass
+    changed = 0
+    for p in py:
+        if p in excl:
+            continue
+        full = os.path.join(root, p)
+        src = open(full).read()
+        new = rewrite_py(p, src, m, calls, mods)
+        for pat, rep in m.get("post", {}).get(p, []):
+            new = re.sub(pat, rep, new)
+        if new != src:
+            ast.parse(new)
+            open(full, "w").write(new)
+            changed += 1
+    for p in text:
+        full = os.path.join(root, p)
+        try:
+            src = open(full).read()
+        except UnicodeDecodeError:
+            continue
+        new = rewrite_dotted(src, mods, names)
+        if new != src:
+            open(full, "w").write(new)
+            changed += 1
+    moved = 0
+    for old, v in m["modules"].items():
+        new = v["to"] if isinstance(v, dict) else v
+        for pre in ("src/", ""):
+            po, pn = pre + old.replace(".", "/") + ".py", pre + new.replace(".", "/") + ".py"
+            if os.path.exists(os.path.join(root, po)):
+                subprocess.run(["git", "-C", root, "mv", po, pn], check=True)
+                moved += 1
+                if isinstance(v, dict) and v.get("shim"):
+                    open(os.path.join(root, po), "w").write(shim_text(old, new))
+                    subprocess.run(["git", "-C", root, "add", po], check=True)
+                break
+    print(f"{changed} files rewritten, {moved} modules moved")
+
+
+# --- step d: configuration keys and event fields ---------------------------------------------------------------------
+
+KEY_VARS = {"key", "k", "key", "keys", "champ", "field", "kk"}
+CONFIG_LIKE: set[str] = set()   # UPPERCASE constants of the file being planned that hold configuration, not a table
+
+
+def is_table(node: ast.AST | None) -> bool:
+    """An UPPERCASE module constant: a lookup table keyed by values (MOVES["charge"]), whose keys are not renamed.
+    A constant whose string keys are mostly configuration keys (KREA = {"defaut": .., "modeles": ..}) is not one."""
+    return isinstance(node, ast.Name) and node.id.isupper() and node.id not in CONFIG_LIKE
+
+
+def plan_keys(src: str, keys: dict[str, str], calls: Callables, report: list[str], path: str):
+    """{(line, col): new} for string constants used as keys, and {(line, col): new} for keyword arguments that are keys."""
+    tree = ast.parse(src)
+    conv = _charpos(src)
+    strs: dict[tuple[int, int], str] = {}
+    kws: dict[tuple[int, int], str] = {}
+    parents: dict[ast.AST, ast.AST] = {}
+    for p in ast.walk(tree):
+        for c in ast.iter_child_nodes(p):
+            parents[c] = p
+
+    groups = set()                                   # m["fait"] reads the regex group (?P<fait>...): kept
+    for c in ast.walk(tree):
+        if isinstance(c, ast.Constant) and isinstance(c.value, str) and "(?P<" in c.value:
+            groups |= set(re.findall(r"\(\?P<(\w+)>", c.value))
+
+    def put(c: ast.AST) -> None:
+        if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value in keys and c.value not in groups:
+            strs[conv(c.lineno, c.col_offset)] = keys[c.value]
+
+    CONFIG_LIKE.clear()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict):
+            ks = [k.value for k in n.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+            if ks and 2 * sum(k in keys for k in ks) > len(ks):
+                CONFIG_LIKE.update(t.id for t in n.targets if isinstance(t, ast.Name) and t.id.isupper())
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Subscript) and not is_table(n.value):
+            put(n.slice)
+        elif isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Attribute) and f.attr in ("get", "pop", "setdefault") and n.args and not is_table(f.value):
+                put(n.args[0])
+            fname = callee_name(f)
+            collector = fname in ("dict", "update") or (fname in calls.params and calls.varkw.get(fname))
+            takes = calls.params.get(fname, set()) if fname in calls.params else set()
+            for kw in n.keywords:
+                if kw.arg in keys and collector and kw.arg not in takes:
+                    if keyword.iskeyword(keys[kw.arg]):
+                        report.append(f"KEYWORD {path}:{kw.lineno} {kw.arg}= kept ({keys[kw.arg]} is a Python keyword)")
+                    else:
+                        kws[conv(kw.lineno, kw.col_offset)] = keys[kw.arg]
+        elif isinstance(n, ast.Compare) and any(isinstance(o, (ast.In, ast.NotIn)) for o in n.ops) \
+                and not any(is_table(c) for c in n.comparators):
+            put(n.left)
+        elif isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Eq, ast.NotEq)):
+            sides = [n.left, n.comparators[0]]          # key != "taille": a variable that holds a key
+            if any(isinstance(x, ast.Name) and x.id in KEY_VARS for x in sides):
+                for x in sides:
+                    put(x)
+        elif isinstance(n, (ast.For, ast.comprehension)) and isinstance(n.iter, (ast.Tuple, ast.List, ast.Set)):
+            for e in n.iter.elts:
+                if isinstance(e, (ast.Tuple, ast.List)) and e.elts:
+                    e = e.elts[0]                        # ((key, file), ...): the first item is the key
+                if isinstance(e, (ast.Tuple, ast.List)):   # (("modeles", "qwen21", "etapes"), 0): a path of keys
+                    for x in e.elts:
+                        put(x)
+                else:
+                    put(e)
+        elif isinstance(n, ast.Set):                     # {"fichier", "base", ...}: the keys a reader accepts
+            for e in n.elts:
+                put(e)
+        elif isinstance(n, ast.Dict):
+            by = parents.get(n)
+            table = isinstance(by, (ast.Assign, ast.AnnAssign)) and any(
+                is_table(t) for t in (by.targets if isinstance(by, ast.Assign) else [by.target]))
+            table = table or (isinstance(by, ast.Attribute) and by.attr == "get") or \
+                (isinstance(by, ast.Subscript) and by.value is n)
+            for k in n.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value in keys:
+                    if table:
+                        report.append(f"TABLE {path}:{k.lineno} {k.value!r} kept (keys of a lookup table)")
+                    else:
+                        put(k)
+    return strs, kws
+
+
+def rewrite_keys(path: str, src: str, keys: dict[str, str], calls: Callables, report: list[str]) -> str:
+    strs, kws = plan_keys(src, keys, calls, report, path)
+    starts = [0]
+    for line in src.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    off = lambda rc: starts[rc[0] - 1] + rc[1]
+    edits = []
+    for t in tokenize.generate_tokens(io.StringIO(src).readline):
+        if t.type == tokenize.STRING and t.start in strs:
+            q = re.match(r"^[rbuRBU]*('|\")", t.string)
+            edits.append((off(t.start), off(t.end), t.string[:q.end()] + strs[t.start] + t.string[-1]))
+        elif t.type == tokenize.NAME and t.start in kws:
+            edits.append((off(t.start), off(t.end), kws[t.start]))
+    out = src
+    for a, b, n in sorted(edits, reverse=True):
+        out = out[:a] + n + out[b:]
+    return out
+
+
+def apply_keys(km: dict, root: str, names: dict[str, str] | None = None) -> None:
+    keys: dict[str, str] = dict(km["keys"])
+    excl = set(km.get("exclude", []))
+    per_file: dict[str, dict[str, str | None]] = km.get("per_file", {})
+    py, _ = files(root)
+    calls = Callables()
+    for p in py:
+        try:
+            calls.add(ast.parse(open(os.path.join(root, p)).read()))
+        except SyntaxError:
+            pass
+    for o, n in (names or {}).items():                 # f(**{"liberer": x}) into a parameter renamed release
+        if o not in keys and n in calls.all_params and not keyword.iskeyword(n):
+            keys[o] = n
+    with open(os.path.join(root, "tools", "keys-effective.json"), "w") as f:   # what pli.compat_keys must read too
+        json.dump({"keys": dict(sorted(keys.items()))}, f, ensure_ascii=False, indent=1)
+    report: list[str] = []
+    changed = 0
+    for p in py:
+        if p in excl:
+            continue
+        k = dict(keys)
+        for o, n in per_file.get(p, {}).items():
+            if n is None:
+                k.pop(o, None)
+            else:
+                k[o] = n
+        full = os.path.join(root, p)
+        src = open(full).read()
+        new = rewrite_keys(p, src, k, calls, report)
+        if new != src:
+            ast.parse(new)
+            open(full, "w").write(new)
+            changed += 1
+    for r in report:
+        print(r)
+    print(f"{changed} files with keys rewritten, {len(report)} table key(s) kept")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="pli-rename", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=("check", "apply", "keys"))
+    ap.add_argument("--keys", default=os.path.join(ROOT, "tools", "keys-map.json"))
+    ap.add_argument("--map", default=os.path.join(ROOT, "tools", "rename-map.json"))
+    ap.add_argument("--root", default=ROOT)
+    a = ap.parse_args()
+    if a.action == "keys":
+        apply_keys(json.load(open(a.keys)), a.root, load_map(a.map)["names"] if os.path.exists(a.map) else None)
+        return 0
+    m = load_map(a.map)
+    if a.action == "check":
+        bad = check(m, a.root)
+        print(f"{bad} problem(s)")
+        return 1 if bad else 0
+    apply(m, a.root)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

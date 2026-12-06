@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""tools/vl-text-export SOURCE DEST: the text model of a vision-language MLX export, as a text-only folder PLI serves.
+
+Liquid AI's d1 decision models (d1-2B, built on LFM3-VL-2B) answer typed questions with calibrated probabilities from
+one forward pass; their text backbone is a plain LFM3 under ``language_model.``. This keeps that backbone (prefix
+removed, vision tower and projector left out), writes ``text_config`` as the folder's config (with the quantization
+of the source) and copies the tokenizer, the chat template and ``calibration.json``. The weights are copied shard by
+shard; nothing is loaded for inference.
+
+PLI 0.7.82 (05/12/2026, Nicolas: « lfm3 … modèles de décision … ça pourrait compléter notre code »).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+
+PREFIX = "language_model."
+COPIED = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "calibration.json", "LICENSE",
+          "special_tokens_map.json", "generation_config.json")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    src, dst = Path(argv[0]).expanduser(), Path(argv[1]).expanduser()
+    cfg = json.loads((src / "config.json").read_text())
+    text = dict(cfg.get("text_config") or {})
+    if not text:
+        print(f"{src}: no text_config, not a vision-language export", file=sys.stderr)
+        return 1
+    for key in ("quantization", "quantization_config"):
+        if isinstance(cfg.get(key), dict):              # per-layer entries: the text model's, without the prefix
+            text[key] = {(k[len(PREFIX):] if k.startswith(PREFIX) else k): v for k, v in cfg[key].items()
+                         if not isinstance(v, dict) or k.startswith(PREFIX)}
+    text.setdefault("tie_word_embeddings", cfg.get("tie_word_embeddings", True))
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        if key in cfg:
+            text.setdefault(key, cfg[key])
+    text["vl_text_export"] = {"source": str(src), "model_type": cfg.get("model_type"),
+                              "architectures": cfg.get("architectures")}
+    dst.mkdir(parents=True, exist_ok=True)
+    mx.set_default_device(mx.cpu)
+    index = src / "model.safetensors.index.json"
+    shards = sorted(set(json.loads(index.read_text())["weight_map"].values())) if index.exists() else ["model.safetensors"]
+    weight_map: dict[str, str] = {}
+    for shard in shards:
+        kept = {k[len(PREFIX):]: v for k, v in mx.load(str(src / shard)).items() if k.startswith(PREFIX)}
+        if kept:
+            mx.save_safetensors(str(dst / shard), kept, metadata={"format": "mlx"})
+            weight_map.update(dict.fromkeys(kept, shard))
+        print(f"{shard}: {len(kept)} tensors of the text model", flush=True)
+    if len(shards) > 1:
+        (dst / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}, indent=1))
+    (dst / "config.json").write_text(json.dumps(text, indent=1))
+    for name in COPIED:
+        if (src / name).exists():
+            shutil.copy2(src / name, dst / name)
+    print(f"{dst}: {len(weight_map)} tensors, model_type {text.get('model_type')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

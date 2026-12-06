@@ -1,0 +1,98 @@
+{
+ "about": "Code PLI took from other projects (tools/pli-vendored lists, checks and updates it). ref: the upstream commit or revision the files were taken at; local_changes: what PLI changed in them, kept as a patch in vendored-patches/ by tools/pli-vendored record.",
+ "components": [
+  {
+   "name": "inkling2-omlx",
+   "upstream": "https://github.com/jundot/omlx",
+   "kind": "git",
+   "ref": "158bfe29",
+   "license": "Apache-2.0",
+   "upstream_dir": "omlx/patches/inkling2",
+   "local_dir": "src/pli/families/inkling2/omlx",
+   "files": [
+    "cache.py",
+    "expert_mma.py",
+    "fused.py",
+    "kernels.py",
+    "loader.py",
+    "loopcd.py",
+    "model.py",
+    "verify_attention.py",
+    "verify_experts.py",
+    "vision.py"
+   ],
+   "local_changes": "the imports from the rest of oMLX go to _compat.py (NAX availability, row-exact arming) and to the helpers in _omlx/ (inkling2-omlx-helpers); the deferred KV realign of oMLX's batch caches is not taken (unused by PLI): vendored-patches/inkling2-omlx.patch",
+   "taken": "2026-11-29"
+  },
+  {
+   "name": "inkling2-omlx-helpers",
+   "upstream": "https://github.com/jundot/omlx",
+   "kind": "git",
+   "ref": "158bfe29",
+   "license": "Apache-2.0",
+   "upstream_dir": "omlx",
+   "local_dir": "src/pli/families/inkling2/omlx/_omlx",
+   "files": [
+    "utils/nax_attention.py",
+    "custom_kernels/nax_tiles.py",
+    "patches/row_exact_gemv.py",
+    "patches/moe_verify_gather.py"
+   ],
+   "local_changes": "nax_attention imports is_nax_available from ../_compat.py and nax_tiles from here: vendored-patches/inkling2-omlx-helpers.patch",
+   "taken": "2026-11-29"
+  },
+  {
+   "name": "minimax-h3-mlx",
+   "upstream": "https://github.com/PipeNetwork/minimax-h3-mlx",
+   "kind": "git",
+   "ref": "b2f7e4d",
+   "license": "Apache-2.0",
+   "upstream_dir": "minimax_h3_mlx",
+   "local_dir": "src/pli/gen/h3mlx",
+   "files": [
+    "adaln.py",
+    "audio_vae.py",
+    "config.py",
+    "dit.py",
+    "load.py",
+    "media.py",
+    "packing.py",
+    "pipeline.py",
+    "quantize.py",
+    "scheduler.py",
+    "text_encoder.py",
+    "video_vae.py"
+   ],
+   "local_changes": "vendored-patches/minimax-h3-mlx.patch: load.py and media.py (PLI 7.6 loading and encoding), pipeline.py (h3.c starting noise, --reuse, --layers, --core-reuse), dit.py (blocks skipped, block stack reused); PLI adds h3mlx_cli.py, flux_ssd.py, rng_h3c.py, reuse.py, couches.py beside it",
+   "taken": "2026-11-26"
+  },
+  {
+   "name": "z-lab-dflash",
+   "upstream": "https://github.com/z-lab/dflash",
+   "kind": "git",
+   "ref": "07ebd93",
+   "license": "MIT",
+   "upstream_dir": "dflash",
+   "local_dir": "src/pli/drafters/vendor/z_lab_dflash",
+   "files": [
+    "model_mlx.py"
+   ],
+   "local_changes": "none (unmodified)",
+   "taken": null
+  },
+  {
+   "name": "deepseek-v4-encoding",
+   "upstream": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash",
+   "kind": "hf",
+   "ref": "60d8d70",
+   "license": "MIT",
+   "upstream_dir": "encoding",
+   "local_dir": "src/pli/families/deepseek_v4/vendor",
+   "files": [
+    "encoding_dsv4.py"
+   ],
+   "local_changes": "none (unmodified)",
+   "taken": null
+  }
+ ]
+}

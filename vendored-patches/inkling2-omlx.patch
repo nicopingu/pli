@@ -1,0 +1,49 @@
+--- a/expert_mma.py
++++ b/expert_mma.py
+@@ -13,7 +13,7 @@
+ 
+ import mlx.core as mx
+ 
+-from ...custom_kernels.nax import is_nax_available
++from ._compat import is_nax_available
+ 
+ MAX_PAIRS = 6144
+ _BM, _BN, _BK = 16, 64, 64
+--- a/kernels.py
++++ b/kernels.py
+@@ -7,9 +7,9 @@
+ 
+ import mlx.core as mx
+ 
+-from ...custom_kernels.nax import is_nax_available
+-from ...utils import nax_attention
+-from ..qwen35_verify_qmm import is_row_exact_armed
++from ._compat import is_nax_available
++from ._omlx.utils import nax_attention
++from ._compat import is_row_exact_armed
+ from . import verify_attention
+ 
+ logger = logging.getLogger(__name__)
+--- a/model.py
++++ b/model.py
+@@ -30,16 +30,16 @@
+ from mlx_lm.models.base import BaseModelArgs
+ from mlx_lm.models.cache import ArraysCache, KVCache
+ 
+-from .. import row_exact_gemv
+-from ..moe_verify_gather import pair_order
+-from ..qwen35_verify_qmm import is_row_exact_armed
++from ._omlx.patches import row_exact_gemv
++from ._omlx.patches.moe_verify_gather import pair_order
++from ._compat import is_row_exact_armed
+ from . import cache as windows
+ from . import expert_mma, fused, kernels, loopcd, verify_experts
+ from .loader import sanitize_weights
+ from .vision import VisionArgs, VisionTower
+ 
+ try:
+-    from .. import qwen35_deferred_realign as deferred
++    from ._omlx_absent import qwen35_deferred_realign as deferred  # PLI: oMLX batch caches unused
+ except ImportError:
+     deferred = None
+ 

@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""pli-affected-tests [--run] [--part N] [BASE [HEAD] | --files F...] (05/12/2026; Nicolas: « 4800 tests c'est overkill,
+cibler l'utile selon les modifications »).
+
+The test files a change touches: files changed between BASE and HEAD (default: main and the working tree), or the files
+given with --files (for example those pli-errors names). Import graph of src/pli and tests/: the direct importers of a
+changed module with every import (lazy ones inside functions too), then their module-level dependents; plus the tests
+that name a changed module (dynamic imports). Past --part (0.6) of the suite, or for a file it cannot place (conftest,
+pyproject, a source file outside any module), the whole suite. --run runs pytest on the list."""
+from __future__ import annotations
+
+import ast, os, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC, TESTS = ROOT / "src", ROOT / "tests"
+
+
+def module_of(path: Path) -> str | None:
+    try:
+        rel = path.resolve().relative_to(SRC)
+    except ValueError:
+        try:
+            rel = path.resolve().relative_to(ROOT)
+        except ValueError:
+            return None
+        if rel.parts[0] != "tests":
+            return None
+    parts = list(rel.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def imports(path: Path, mod: str, top_only: bool = False) -> set[str]:
+    """Imported module names; ``top_only``: the module's own top level (and its if/try blocks), not inside functions."""
+
+    try:
+        tree = ast.parse(path.read_text(errors="ignore"))
+    except SyntaxError:
+        return set()
+    pkg = mod if path.name == "__init__.py" else mod.rpartition(".")[0]
+    out: set[str] = set()
+    def top(body):
+        for n in body:
+            yield n
+            for f in ("body", "orelse", "finalbody", "handlers"):
+                if isinstance(n, (ast.If, ast.Try)) and hasattr(n, f):
+                    yield from top(getattr(n, f) if f != "handlers" else [x for h in n.handlers for x in h.body])
+    for node in (top(tree.body) if top_only else ast.walk(tree)):
+        if isinstance(node, ast.Import):
+            out.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                up = pkg.split(".")
+                up = up[: len(up) - node.level + 1] if node.level > 1 else up
+                base = ".".join(up + ([base] if base else []))
+            out.add(base)
+            out.update(f"{base}.{a.name}" for a in node.names)
+    return out
+
+
+def graph(top_only: bool = False) -> tuple[dict[str, Path], dict[str, set[str]]]:
+    files: dict[str, Path] = {}
+    for root in (SRC / "pli", TESTS):
+        for p in root.rglob("*.py"):
+            if "__pycache__" not in p.parts:
+                m = module_of(p)
+                if m:
+                    files[m] = p
+    deps = {m: {i for i in imports(p, m, top_only) if i in files or i.rpartition(".")[0] in files} for m, p in files.items()}
+    for m, d in deps.items():          # "from pkg import name": name is a module, or pkg
+        deps[m] = {i if i in files else i.rpartition(".")[0] for i in d}
+    return files, deps
+
+
+def changed(base: str, head: str | None) -> list[Path]:
+    cmd = ["git", "-C", str(ROOT), "diff", "--name-only", base] + ([head] if head else [])
+    names = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.split()
+    if not head:
+        names += subprocess.run(["git", "-C", str(ROOT), "ls-files", "--others", "--exclude-standard"],
+                                capture_output=True, text=True).stdout.split()
+    return [ROOT / n for n in dict.fromkeys(names)]
+
+
+def select(paths: list[Path], part: float) -> tuple[list[str] | None, str]:
+    # direct importers with every import (lazy ones in functions too); beyond them, module-level imports only: a
+    # registry that imports each family inside a function (pli.families) would otherwise tie every test to every family
+    files, deps = graph()
+    _, deps_top = graph(top_only=True)
+    users: dict[str, set[str]] = {}
+    users_top: dict[str, set[str]] = {}
+    for m, d in deps.items():
+        for i in d:
+            users.setdefault(i, set()).add(m)
+    for m, d in deps_top.items():
+        for i in d:
+            users_top.setdefault(i, set()).add(m)
+    tests_all = sorted(m for m in files if m.startswith("tests.") and files[m].name.startswith("test_"))
+    seeds, why = set(), []
+    for p in paths:
+        rel = p.relative_to(ROOT).as_posix()
+        if rel.startswith(("docs/", "CHANGELOG", "README", "RUNBOOK", "NOTICE", "LICENSE")) or rel.endswith(".md"):
+            continue
+        if rel in ("tests/conftest.py", "pyproject.toml") or rel.startswith(("tests/conftest", "requirements")):
+            return None, f"{rel}: the whole suite"
+        if p.suffix == ".py":
+            m = module_of(p)
+            if m in files:
+                seeds.add(m); continue
+        if rel.startswith("src/pli/config/") or rel.startswith(("tools/pli-settings", "tools/pli-reglages")):
+            seeds.add("tests.test_pli_settings"); continue
+        if rel.startswith("tools/"):        # a tool: the tests that name it
+            name = p.name
+            seeds.update(t for t in tests_all if name in files[t].read_text(errors="ignore")); continue
+        if rel.startswith("src/pli/"):     # a data, kernel or web file inside a package: the nearest package
+            parent, m = p.parent, None
+            while parent != SRC and m not in files:
+                m = module_of(parent / "__init__.py") if (parent / "__init__.py").exists() else None
+                parent = parent.parent
+            if m in files:
+                seeds.add(m); continue
+        if p.exists():
+            why.append(rel)
+    if why:
+        return None, f"not placed: {', '.join(why[:5])}: the whole suite"
+    first = {u for m in seeds for u in users.get(m, ())}
+    hit, todo = set(seeds) | first, list(set(seeds) | first)
+    while todo:
+        for u in users_top.get(todo.pop(), ()):
+            if u not in hit:
+                hit.add(u); todo.append(u)
+    named = {m.rpartition(".")[2] for m in seeds if m.startswith("pli.")}
+    chosen = {t for t in tests_all if t in hit}
+    chosen |= {t for t in tests_all if any(f"{n}" in files[t].read_text(errors="ignore") for n in named if len(n) > 5)}
+    if len(chosen) > part * len(tests_all):
+        return None, f"{len(chosen)} of {len(tests_all)} test files: the whole suite"
+    return sorted(str(files[t].relative_to(ROOT)) for t in chosen), f"{len(chosen)} of {len(tests_all)} test files"
+
+
+def main() -> int:
+    run = "--run" in sys.argv
+    if "--files" in sys.argv:
+        names = [a for a in sys.argv[sys.argv.index("--files") + 1:] if not a.startswith("--")]
+        tests, why = select([ROOT / n for n in names], 1.0)
+        print(f"[pli-affected-tests] {len(names)} files given: {why}", file=sys.stderr)
+        if not run:
+            print("\n".join(tests) if tests else ("no test" if tests == [] else "tests")); return 0
+        if tests == []:
+            return 0
+        return subprocess.call([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + (tests or ["tests"]), cwd=ROOT)
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    part = 0.6
+    if "--part" in sys.argv:
+        part = float(sys.argv[sys.argv.index("--part") + 1]); args = [a for a in args if a != sys.argv[sys.argv.index("--part") + 1]]
+    base = args[0] if args else "main"
+    head = args[1] if len(args) > 1 else None
+    tests, why = select(changed(base, head), part)
+    print(f"[pli-affected-tests] {base}..{head or 'working tree'}: {why}", file=sys.stderr)
+    if not run:
+        print("\n".join(tests) if tests else "tests")
+        return 0
+    if tests == []:
+        print("[pli-affected-tests] no test touched", file=sys.stderr); return 0
+    return subprocess.call([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + (tests or ["tests"]), cwd=ROOT)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,21 @@
+{
+  "_note": "Example: replace /chemin/pli with your directory (absolute paths). tools/pli-profil writes these files with the machine's paths (templates/launch-profiles).",
+  "reserve_gb": 6,
+  "families": {
+    "audio": {
+      "argv": [
+        "/chemin/pli/venvs/mlx-audio/bin/python",
+        "-I",
+        "/chemin/pli/source/src/pli/gen/child_audio.py",
+        "--port",
+        "{port}",
+        "--voices",
+        "/chemin/pli/source/docs/pli-gen-voix.exemple.json"
+      ],
+      "port": 18102,
+      "memory_gb": 24,
+      "unload_delay_s": 600,
+      "sante_delai_s": 60
+    }
+  }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>fr.fenix.pli-errors</string>
+	<key>ProgramArguments</key>
+	<array><string>/opt/homebrew/bin/python3</string><string>/Users/c3po/serveurs/protocole/pli-errors</string><string>scan</string></array>
+	<key>StartInterval</key><integer>120</integer>
+	<key>RunAtLoad</key><true/>
+	<key>LowPriorityIO</key><true/>
+	<key>Nice</key><integer>10</integer>
+	<key>StandardErrorPath</key><string>/Users/c3po/serveurs/logs/pli-errors-tool.err</string>
+</dict>
+</plist>

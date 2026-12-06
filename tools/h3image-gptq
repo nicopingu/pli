@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""tools/h3image-gptq (PLI 7.6.16, Nicolas 02/12/2026 22 h 15 : « h3 image … tu me fais un gptq macaq dessus ? c'est
+sûrement un souci DiT de netteté ») : le DiT de MiniMax-H3-Image en 4 bits calibré.
+
+Le 4 bits servi (h3-image-mlx-4bit) est un arrondi simple de chaque poids (mx.quantize). Ici, comme pour le DiT vidéo
+(tools/h3mlx-gptq, dont ce script reprend tels quels GPTQ, le flip de MACaQ et l'emballage des codes) :
+
+1. ``hessiennes`` : de vrais rendus du paquet minimax_h3_mlx (DiT bf16 quantifié en 8 bits au chargement, gardé en
+   mémoire pour toute la passe, encodeur de texte 4 bits du servi) sur des prompts de calibrage. Pour chaque couche
+   visée, H = somme de x^T x de ses entrées (float32), sur un sous-échantillon de lignes à chaque appel (les 6 étapes,
+   donc tous les niveaux de bruit). to_q, to_k et to_v lisent la même entrée : une seule H (« attn.qkv »). 1,26 Go de
+   H par bloc : passes par groupe de blocs (--blocs 0-16, puis 17-33, puis 34-49).
+2. ``quantifier`` : par couche, poids bf16 de la source, GPTQ par groupes de 64 colonnes puis flip ; écrit les deux
+   variantes et l'erreur de chaque couche contre l'arrondi simple (rapport.jsonl).
+3. ``assembler`` : un dossier de modèle complet (te, vae, tokenizer liés au 4 bits servi ; dit/ recopié avec les blocs
+   calibrés) que le catalogue d'images lit tel quel (« chemin »).
+
+  tools/h3image-gptq hessiennes SORTIE_H --source BF16 --base SERVI_4BITS --paquet PAQUET --prompts CALIB.jsonl
+        --blocs 0-16 [--lignes 2048] [--taille 1024] [--controle CONTROLE.jsonl --temoins 0,8,16]
+  tools/h3image-gptq quantifier SORTIE_H BF16 SORTIE_Q [--blocs 0-49] [--damp 0.05] [--flip 512] [--lam 0.05]
+  tools/h3image-gptq assembler SERVI_4BITS SORTIE_Q gptq|flip SORTIE_MODELE
+
+CALIB.jsonl : une ligne par image, {"p": prompt, "seed": n}. Lancé par le python du venv h3img (mlx, numpy, PIL,
+tokenizers). SIGTERM : la passe finit son image, écrit les H partielles et l'état ; relancée, elle reprend.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import importlib.machinery
+import json
+import os
+import random
+import shutil
+import signal
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+ICI = Path(__file__).resolve().parent
+_V = importlib.machinery.SourceFileLoader("h3mlx_gptq", str(ICI / "h3mlx-gptq")).load_module()
+gptq, flip, inverse_chol, wrap, loss, Acc = _V.gptq, _V.flip, _V.inverse_chol, _V.wrap, _V.loss, _V.Acc
+BITS, GS = _V.BITS, _V.GS
+
+LINEAIRES = ("attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "ff.net.0.proj", "ff.net.2")
+INPUT = {"attn.to_q": "attn.qkv", "attn.to_k": "attn.qkv", "attn.to_v": "attn.qkv",
+          "attn.to_out.0": "attn.to_out.0", "ff.net.0.proj": "ff.net.0.proj", "ff.net.2": "ff.net.2"}
+H_NAMES = ("attn.qkv", "attn.to_out.0", "ff.net.0.proj", "ff.net.2")
+NB_BLOCKS = 50
+STOP = False
+
+
+def _stop(*_):
+    global STOP
+    STOP = True
+
+
+def blocks_de(text: str) -> list[int]:
+    out = []
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def paquet(path: str):
+    """Le paquet minimax_h3_mlx chargé par son dossier (comme fils_image : son venv n'est pas importé)."""
+    p = Path(path)
+    sys.path.insert(0, str(p.parent))
+    m = {n: importlib.import_module(f"{p.name}.{n}") for n in ("dit", "layout", "pipeline", "text_encoder", "ops")}  # fixed module names; nosemgrep: python.lang.security.audit.non-literal-import.non-literal-import
+    return m
+
+
+# ------------------------------------------------------------------------------------------------ 1. hessiennes
+
+ACC: dict[str, Acc] = {}
+ACCV: dict[str, Acc] = {}
+PHASE = ["cal"]
+IDS: dict[int, str] = {}
+LINES = [2048]
+RNG = random.Random(1202)
+
+
+def capture(path: str, x: mx.array) -> None:
+    a = ACC.get(path) if PHASE[0] == "cal" else ACCV.get(path)
+    if a is None:
+        return
+    xf = x.reshape(-1, x.shape[-1])
+    r = xf.shape[0]
+    a.s_max = max(a.s_max, r)
+    if r > LINES[0]:
+        pas = r // LINES[0]
+        xf = xf[RNG.randrange(pas)::pas][: LINES[0]]
+    xf = xf.astype(mx.float32)
+    h = xf.T @ xf
+    a.H = h if a.H is None else a.H + h
+    a.n += xf.shape[0]
+    a.appels += 1
+    mx.eval(a.H)
+
+
+def installer_crochets(m) -> None:
+    dit_mod = m["dit"]
+    clean = dit_mod.qlinear
+
+    def qlinear(x, layer):
+        c = IDS.get(id(layer))
+        if c is not None:
+            capture(c, x)
+        return clean(x, layer)
+    dit_mod.qlinear = qlinear
+    load = dit_mod.DiT._load_block
+
+    def _load_block(self, i):
+        layers = load(self, i)
+        for lin in ("attn.to_q", "attn.to_out.0", "ff.net.0.proj", "ff.net.2"):   # to_k, to_v : même entrée que to_q
+            IDS[id(layers[lin])] = f"blocks.{i}.{INPUT[lin]}"
+        return layers
+    dit_mod.DiT._load_block = _load_block
+
+
+def write_h(directory: Path, blocks: list[int], acc: dict, sous: str = "H") -> None:
+    (directory / sous).mkdir(parents=True, exist_ok=True)
+    for i in blocks:
+        p = f"blocks.{i}"
+        d = {n: acc[f"{p}.{n}"].H for n in H_NAMES if f"{p}.{n}" in acc and acc[f"{p}.{n}"].H is not None}
+        if not d:
+            continue
+        meta = {n: json.dumps({"lines": acc[f"{p}.{n}"].n, "appels": acc[f"{p}.{n}"].appels,
+                               "s_max": acc[f"{p}.{n}"].s_max}) for n in d}
+        tmp = directory / sous / f"{p}.tmp.safetensors"
+        mx.save_safetensors(str(tmp), d, metadata=meta)
+        os.replace(tmp, directory / sous / f"{p}.safetensors")
+
+
+def read_h(directory: Path, p: str, sous: str = "H"):
+    d, meta = mx.load(str(directory / sous / f"{p}.safetensors"), return_metadata=True)
+    return d, {k: json.loads(v) for k, v in meta.items() if k in H_NAMES}
+
+
+def poids_mixtes(output: Path, source: Path, base: Path, dit_served: bool = False) -> Path:
+    """dit/ de la source bf16 (ou du 4 bits servi avec --dit servi4), le reste (te, tokenizer, vae, config) du 4 bits
+    servi, par liens."""
+    w = output / "poids"
+    w.mkdir(parents=True, exist_ok=True)
+    for name, de in (("dit", (base if dit_served else source) / "dit"), ("te", base / "te"), ("tokenizer", base / "tokenizer"),
+                    ("vae", base / "vae"), ("config.json", base / "config.json")):
+        if not (w / name).exists():
+            os.symlink(de, w / name)
+    return w
+
+
+def hessiennes(a: argparse.Namespace) -> int:
+    signal.signal(signal.SIGTERM, _stop)
+    output = Path(a.output)
+    output.mkdir(parents=True, exist_ok=True)
+    LINES[0] = a.lines
+    m = paquet(a.paquet)
+    blocks = blocks_de(a.blocks)
+    for i in blocks:
+        for n in H_NAMES:
+            ACC[f"blocks.{i}.{n}"] = Acc()
+    temoins = [int(t) for t in a.temoins.split(",") if t != ""] if a.temoins else []
+    for t in temoins:
+        if t not in blocks:
+            raise SystemExit(f"témoin {t} hors du groupe {a.blocks}")
+        for n in H_NAMES:
+            ACCV[f"blocks.{t}.{n}"] = Acc()
+    state_file = output / "etat.json"
+    state = json.loads(state_file.read_text()) if state_file.exists() else {"faits": [], "blocks": a.blocks}
+    if state["faits"]:
+        if state.get("blocks") != a.blocks:
+            raise SystemExit(f"{state_file} : autre groupe ({state.get('blocks')}), dossier à changer")
+        for sous, mapping, ids in (("H", ACC, blocks), ("Hv", ACCV, temoins)):
+            for i in ids:
+                if (output / sous / f"blocks.{i}.safetensors").exists():
+                    d, meta = read_h(output, f"blocks.{i}", sous)
+                    for n, h in d.items():
+                        c = mapping[f"blocks.{i}.{n}"]
+                        c.H, c.n, c.appels, c.s_max = h, meta[n]["lines"], meta[n]["appels"], meta[n]["s_max"]
+        print(f"reprise : {len(state['faits'])} images déjà vues", flush=True)
+
+    def read(f):
+        return [json.loads(l) for l in Path(f).read_text(encoding="utf-8").splitlines() if l.strip()] if f else []
+    prompts = read(a.prompts)
+    n_cal = len(prompts)
+    prompts += read(a.check) if temoins else []
+    servi4 = a.dit == "servi4"
+    w = poids_mixtes(output, Path(a.source), Path(a.base), servi4)
+
+    # encodeur de texte d'abord, pour toutes les images, puis libéré : il ne doit pas tenir à côté du DiT et des H
+    te_dir = output / "te"
+    te_dir.mkdir(exist_ok=True)
+    if any(not (te_dir / f"{i:02d}.npz").exists() for i in range(len(prompts))):
+        te = m["text_encoder"].TextEncoder(w / "te", w / "tokenizer", dtype=mx.bfloat16, quantize=None)
+        for i, q in enumerate(prompts):
+            f = te_dir / f"{i:02d}.npz"
+            if f.exists():
+                continue
+            ids = te.tokenize(q["p"])
+            h = te(ids)
+            mx.eval(h)
+            np.savez(f, h=np.array(h.astype(mx.float32)), n=len(ids))
+        del te
+        mx.clear_cache()
+    print("encodeur de texte : fait", flush=True)
+
+    installer_crochets(m)
+    L, dit_mod = m["layout"], m["dit"]
+    t0 = time.perf_counter()
+    # 03/12 (Nicolas : « pas la peine de couper la prod ») : --dit servi4 rend le calibrage avec le DiT 4 bits servi
+    # (12 Go au lieu de 22) pour tenir à côté du 27B ; les entrées des couches s'écartent un peu de celles du bf16.
+    dit = dit_mod.DiT(w / "dit", stream=False, dtype=mx.bfloat16,
+                      quantize=None if servi4 else {"bits": a.dit_bits, "group_size": 64})
+    print(f"DiT {'4 bits servi' if servi4 else str(a.dit_bits) + ' bits'} chargé en {time.perf_counter() - t0:.0f} s, pic {mx.get_peak_memory() / 2**30:.1f} Gio",
+          flush=True)
+    randn = m["pipeline"].randn
+    t, sigmas = L.sampling_grid()
+    reference_t = dit.t_index(L.REFERENCE_T)
+    hh = ww = a.size
+    for i, q in enumerate(prompts):
+        if i in state["faits"]:
+            continue
+        PHASE[0] = "cal" if i < n_cal else "val"
+        tc = time.perf_counter()
+        z = np.load(te_dir / f"{i:02d}.npz")
+        h_txt, n_text = mx.array(z["h"]).astype(mx.bfloat16), int(z["n"])
+        canvas = L.canvas_size(hh, ww, hh * ww)
+        lay = L.Layout(n_text=n_text, text_tags=np.full(n_text, L.TEXT_TAG), latent_h=canvas[0] // L.RATIO,
+                       latent_w=canvas[1] // L.RATIO)
+        noise = randn((1, L.CHANNELS, 1, lay.latent_h, lay.latent_w), int(q.get("seed", 42)))
+        rows = mx.array(L.patchify(np.asarray(noise, np.float32).reshape(L.CHANNELS, lay.latent_h, lay.latent_w)))
+        text_h = dit.embed_text(h_txt)
+        rope = m["dit"].rope_tables(lay.position_ids(), mx.bfloat16)
+        target = slice(lay.target_start, lay.length)
+        for k in range(len(t)):
+            runs = lay.runs(dit.t_index(float(t[k])), reference_t)
+            v = dit(rows, text_h, runs, rope, step=k, target=target)
+            rows = rows + mx.array(np.float32(sigmas[k]) - np.float32(sigmas[k + 1]), dtype=mx.float32) * v
+            mx.eval(rows)
+        del rows, text_h, rope
+        mx.clear_cache()
+        state["faits"].append(i)
+        a0 = ACC[f"blocks.{blocks[0]}.attn.qkv"]
+        print(f"image {i} faite en {time.perf_counter() - tc:.0f} s ; lignes par couche {a0.n} (séquence {a0.s_max}), "
+              f"pic {mx.get_peak_memory() / 2**30:.1f} Gio", flush=True)
+        if STOP and len(state["faits"]) < len(prompts):
+            write_h(output, blocks, ACC)
+            write_h(output, temoins, ACCV, "Hv")
+            state_file.write_text(json.dumps(state))
+            print("arrêt demandé : H partielles écrites, reprise possible", flush=True)
+            return 143
+    write_h(output, blocks, ACC)
+    write_h(output, temoins, ACCV, "Hv")
+    state["fini"] = True
+    state_file.write_text(json.dumps(state))
+    print(f"H écrites ; passe {time.perf_counter() - t0:.0f} s", flush=True)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ 2. quantifier
+
+def quantifier(a: argparse.Namespace) -> int:
+    signal.signal(signal.SIGTERM, _stop)
+    dh, source, output = Path(a.hessiennes), Path(a.source), Path(a.output)
+    for v in ("gptq", "flip"):
+        (output / v).mkdir(parents=True, exist_ok=True)
+    rapport = open(output / "rapport.jsonl", "a")
+    t0 = time.perf_counter()
+    for i in blocks_de(a.blocks):
+        p = f"blocks.{i}"
+        if (output / "flip" / f"{i:02d}.safetensors").exists():
+            continue
+        if not (dh / "H" / f"{p}.safetensors").exists():
+            print(f"{p} : pas de H, sauté", flush=True)
+            continue
+        tb = time.perf_counter()
+        Hs, meta = read_h(dh, p)
+        Hv = read_h(dh, p, "Hv")[0] if (dh / "Hv" / f"{p}.safetensors").exists() else {}
+        src = mx.load(str(source / "dit" / "blocks" / f"{i:02d}.safetensors"))
+        sorties = {"gptq": {}, "flip": {}}
+        for lin in LINEAIRES:
+            key = f"transformer_blocks.{i}.{lin}"
+            H = Hs[INPUT[lin]]
+            W16 = src[f"{key}.weight"]
+            Wt = W16.astype(mx.float32)
+            ref = float(mx.sum((Wt @ H) * Wt))
+            wr, sr, br = mx.quantize(W16, group_size=GS, bits=BITS)
+            e_rtn = loss(Wt, mx.dequantize(wr, sr, br, group_size=GS, bits=BITS).astype(mx.float32), H) / ref
+            tq = time.perf_counter()
+            U = inverse_chol(H, a.damp)
+            Q, S, B = gptq(Wt, U)
+            del U
+            Se, Be = mx.repeat(S, GS, axis=1), mx.repeat(B, GS, axis=1)
+            e_gptq = loss(Wt, Se * Q + Be, H) / ref
+            s_gptq = time.perf_counter() - tq
+            tf = time.perf_counter()
+            try:
+                Q2, rel = flip(Wt, Q, Se, Be, H, a.lam, a.flip) if a.flip > 0 else (Q, {"tours": 0, "deplacements": 0})
+            except RuntimeError as e:
+                print(f"  {key} flip refusé ({e}) : gptq gardé", flush=True)
+                Q2, rel = Q, {"tours": -1, "deplacements": 0}
+            e_flip = loss(Wt, Se * Q2 + Be, H) / ref
+            s_flip = time.perf_counter() - tf
+            val = {}
+            if INPUT[lin] in Hv:
+                hv = Hv[INPUT[lin]]
+                rv = float(mx.sum((Wt @ hv) * Wt))
+                Wr = mx.dequantize(wr, sr, br, group_size=GS, bits=BITS).astype(mx.float32)
+                val = {"val_rtn": loss(Wt, Wr, hv) / rv, "val_gptq": loss(Wt, Se * Q + Be, hv) / rv,
+                       "val_flip": loss(Wt, Se * Q2 + Be, hv) / rv}
+                del Wr, hv
+            s16, b16 = S.astype(mx.bfloat16), B.astype(mx.bfloat16)
+            for v, q in (("gptq", Q), ("flip", Q2)):
+                w = wrap(q)
+                assert w.shape == wr.shape, (key, w.shape, wr.shape)
+                sorties[v].update({f"{key}.weight": w, f"{key}.scales": s16, f"{key}.biases": b16})
+            mx.eval(sorties["gptq"], sorties["flip"])
+            l = {"layer": key, "forme": list(Wt.shape), "lignes_h": meta[INPUT[lin]]["lines"], "rtn": e_rtn,
+                 "gptq": e_gptq, "flip": e_flip, "gain_gptq": e_rtn / e_gptq if e_gptq else None,
+                 "gain_flip": e_rtn / e_flip if e_flip else None, "s_gptq": round(s_gptq, 1), "s_flip": round(s_flip, 1),
+                 **rel, **val}
+            rapport.write(json.dumps(l) + "\n")
+            rapport.flush()
+            print(f"  {key:40s} rtn {e_rtn:.5f} gptq {e_gptq:.5f} (x{l['gain_gptq']:.2f}) flip {e_flip:.5f} "
+                  f"(x{l['gain_flip']:.2f}) {s_gptq:.0f}+{s_flip:.0f} s"
+                  + (f" | contrôle rtn {val['val_rtn']:.5f} flip {val['val_flip']:.5f}" if val else ""), flush=True)
+            del H, W16, Wt, Q, Q2, Se, Be
+            mx.clear_cache()
+        for v in ("gptq", "flip"):
+            mx.save_safetensors(str(output / v / f"{i:02d}.safetensors"), sorties[v], metadata={"format": "mlx"})
+        print(f"{p} : {time.perf_counter() - tb:.0f} s, pic {mx.get_peak_memory() / 2**30:.1f} Gio", flush=True)
+        del Hs, sorties, src
+        mx.clear_cache()
+        if STOP:
+            print("arrêt demandé : reprise possible", flush=True)
+            return 143
+    print(f"quantification : {time.perf_counter() - t0:.0f} s", flush=True)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ 3. assembler
+
+def assembler(a: argparse.Namespace) -> int:
+    base, q, out = Path(a.base), Path(a.output_q) / a.variant, Path(a.output)
+    manque = [i for i in range(NB_BLOCKS) if not (q / f"{i:02d}.safetensors").exists()]
+    if manque:
+        raise SystemExit(f"{len(manque)} blocs sans version calibrée (ex. {manque[:3]}) : quantifier d'abord")
+    (out / "dit" / "blocks").mkdir(parents=True, exist_ok=True)
+    for name in ("te", "tokenizer", "vae"):
+        if not (out / name).exists():
+            os.symlink(base / name, out / name)
+    for name in ("config.json", "LICENSE", "NOTICE", "README.md"):
+        if (base / name).exists():
+            shutil.copy(base / name, out / name)
+    for name in ("core.safetensors", "refiner.safetensors", "dit.json"):
+        shutil.copy(base / "dit" / name, out / "dit" / name)
+    if not (out / "dit" / "modulation").exists():
+        shutil.copytree(base / "dit" / "modulation", out / "dit" / "modulation")
+    remplaces = 0
+    for i in range(NB_BLOCKS):
+        d = dict(mx.load(str(base / "dit" / "blocks" / f"{i:02d}.safetensors")))
+        n = mx.load(str(q / f"{i:02d}.safetensors"))
+        for key, v in n.items():
+            if key not in d or d[key].shape != v.shape:
+                raise SystemExit(f"{key} : absente ou de forme {v.shape} contre le 4 bits servi")
+            d[key] = v.astype(d[key].dtype)
+            remplaces += 1
+        mx.eval(list(d.values()))
+        mx.save_safetensors(str(out / "dit" / "blocks" / f"{i:02d}.safetensors"), d, metadata={"format": "mlx"})
+        del d, n
+        mx.clear_cache()
+    c = json.loads((out / "config.json").read_text())
+    c["pli"] = {"methode": f"{a.variant} (tools/h3image-gptq, PLI 7.6.16)", "base": str(base), "tenseurs_remplaces": remplaces}
+    (out / "config.json").write_text(json.dumps(c, indent=1))
+    print(json.dumps(c["pli"]), flush=True)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="h3image-gptq")
+    s = ap.add_subparsers(dest="cmd", required=True)
+    h = s.add_parser("hessiennes")
+    h.add_argument("output")
+    h.add_argument("--source", required=True)
+    h.add_argument("--base", required=True)
+    h.add_argument("--paquet", required=True)
+    h.add_argument("--prompts", required=True)
+    h.add_argument("--blocs", dest='blocks', required=True)
+    h.add_argument("--lignes", dest='lines', type=int, default=2048)
+    h.add_argument("--taille", dest='size', type=int, default=1024)
+    h.add_argument("--dit-bits", type=int, default=8)
+    h.add_argument("--dit", choices=("source8", "servi4"), default="source8",
+                   help="DiT des rendus de calibrage : bf16 réduit à 8 bits (22 Go) ou 4 bits servi (12 Go)")
+    h.add_argument("--controle", dest='check')
+    h.add_argument("--temoins", default="")
+    qz = s.add_parser("quantifier")
+    qz.add_argument("hessiennes")
+    qz.add_argument("source")
+    qz.add_argument("output")
+    qz.add_argument("--blocs", dest='blocks', default="0-49")
+    qz.add_argument("--damp", type=float, default=0.05)
+    qz.add_argument("--flip", type=int, default=512)
+    qz.add_argument("--lam", type=float, default=0.05)
+    asm = s.add_parser("assembler")
+    asm.add_argument("base")
+    asm.add_argument("output_q")
+    asm.add_argument("variant", choices=("gptq", "flip"))
+    asm.add_argument("output")
+    a = ap.parse_args(argv)
+    return {"hessiennes": hessiennes, "quantifier": quantifier, "assembler": assembler}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

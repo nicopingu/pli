@@ -1,0 +1,51 @@
+{
+  "default": "qwen21",
+  "models": {
+    "qwen21": {
+      "class": "qwen21",
+      "memory_gb": 26,
+      "path": "${PLI_MODELE_IMAGE}",
+      "scheduler": "linear",
+      "steps": 40,
+      "guidance": 4.0,
+      "size": "1024x1024",
+      "cache_limit_gb": 4,
+      "release_encoder": true,
+      "low_ram": false,
+      "targets": [
+        {
+          "source": "img_in",
+          "model": "img_in"
+        },
+        {
+          "source": "proj_out",
+          "model": "proj_out"
+        },
+        {
+          "source": "norm_out.linear",
+          "model": "norm_out.linear"
+        },
+        {
+          "source": "txt_in.in_layer",
+          "model": "txt_in.in_layer"
+        },
+        {
+          "source": "txt_in.out_layer",
+          "model": "txt_in.out_layer"
+        }
+      ]
+    }
+  },
+  "lora": {
+    "lightning": {
+      "path": "${PLI_LORA_IMAGE}",
+      "base": [
+        "qwen21"
+      ],
+      "force": 1.0,
+      "scheduler": "lightning2",
+      "steps": 4,
+      "guidance": 1.0
+    }
+  }
+}

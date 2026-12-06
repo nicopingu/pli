@@ -1,0 +1,6 @@
+name: pli-prefill
+version: "1.0.0"
+description: "PLI 6.2 (P2) : instantané de démarrage de Hermes dans PLI. À chaque requête vers PLI, le plugin garde la base du prompt (messages système en tête et outils) ; au démarrage de Hermes, il l'envoie à POST /v1/pli/prefill, qui la lit et garde ses points de reprise sans répondre (priorité de fond). Sans toucher au code de Hermes. Réglages : plugins.entries.pli-prefill.settings (provider, base_url, key_env, delai_s). Kill switch PLI_PREFILL_DISABLE=1."
+author: "Claude (conversation PLI 5, 26/11/2026)"
+provides_hooks: []
+provides_middleware: [llm_request]

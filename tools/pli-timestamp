@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""pli-timestamp: copies its input to its output, each line led by its date and time ("2026-12-05 01:02:03 ").
+
+The PLI launcher pipes the server's output through it into the log (Nicolas, 05/12/2026: « pourquoi on horodate pas ? »),
+so every line of the log, Python traces and children's output included, says when it was written; pli-errors keeps that
+time. SIGTERM and SIGINT are ignored: when launchd stops the group, the server's last lines (a crash trace) are still
+written; it ends at the end of its input, when the server's side of the pipe closes."""
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+source, out = sys.stdin.buffer, sys.stdout.buffer
+for line in iter(source.readline, b""):
+    out.write(time.strftime("%Y-%m-%d %H:%M:%S ").encode() + line)
+    out.flush()

@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""tools/h3mlx-gptq (PLI 7.6.7, Nicolas 28/11 23 h 28 : « 4 bits gptq + macaq ») : le DiT de H3 en 4 bits calibré.
+
+Le 4 bits publié (MiniMax-H3-MLX-4bit) est un arrondi simple : chaque poids va au cran le plus proche, sans regarder
+quelles entrées comptent. Ici, comme pour le 27B (GPTQ v2 puis flip MACaQ, novembre 2026) :
+
+1. ``hessiennes`` : de vrais rendus (h3mlx, DiT 8 bits lu sur le SSD) sur des prompts de calibrage ; pour chaque
+   couche linéaire visée, H = somme de x^T x de ses entrées (float32), sur un sous-échantillon de lignes à chaque appel
+   (toutes les étapes, donc tous les niveaux de bruit). Les H d'un groupe de blocs sont gardées en mémoire puis écrites
+   (1,26 Go par bloc : on ne peut pas tenir les 50 blocs à la fois, d'où des passes par groupe).
+2. ``quantifier`` : par couche, poids BF16 publiés, GPTQ par groupes de 64 colonnes (algorithme de mlx-lm
+   ``quant/gptq.py``, mêmes formules, une boucle compilée par groupe), puis le flip de MACaQ (huawei-csl/MACaQ,
+   Apache-2.0 : chaque code monte ou descend d'un cran si l'erreur pondérée par H baisse, échelles figées ; repris de
+   r2d2 banc/flip_mlx.py du 15/11). Écrit les deux variantes (gptq, flip) et l'erreur de chaque couche contre
+   l'arrondi simple. Les échelles sont arrondies en BF16 avant GPTQ : les codes correspondent aux échelles stockées.
+3. ``assembler`` : recopie le 4 bits publié en remplaçant les couches du cœur (même recette : cœur 4 bits g64, AdaLN
+   8 bits, le reste inchangé) ; load_dit et le catalogue le lisent tel quel.
+
+  PYTHONPATH=src tools/h3mlx-gptq hessiennes SORTIE_H --prompts CALIB.jsonl --blocs 0-24 [--refiner] [--lignes 2048]
+        [--controle CONTROLE.jsonl --temoins 0,12,24]
+        --fl2va DOSSIER --transformer DIT_8BITS [--stream-memory 4] [--te-bits 8]
+  PYTHONPATH=src tools/h3mlx-gptq quantifier SORTIE_H SOURCE_BF16 SORTIE_Q [--blocs 0-49] [--refiner]
+        [--damp 0.05] [--flip 512] [--lam 0.05]
+  PYTHONPATH=src tools/h3mlx-gptq assembler BASE_4BITS SORTIE_Q gptq|flip SORTIE_MODELE
+
+CALIB.jsonl : une ligne par clip, {"p": prompt, "seed": n, "width": w, "height": h, "frames": n, "steps": n}.
+SIGTERM : la passe en cours finit son clip, écrit les H partielles et l'état ; relancée, elle reprend (``etat.json``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import signal
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+
+BITS, GS = 4, 64
+NIV = 2 ** BITS - 1
+LINEAIRES = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+N_REFINER = 2
+STOP = False
+
+
+def _stop(*_):
+    global STOP
+    STOP = True
+
+
+def blocks_de(text: str) -> list[int]:
+    a, _, b = text.partition("-")
+    return list(range(int(a), int(b or a) + 1))
+
+
+def prefixes(blocks: list[int], refiner: bool) -> list[str]:
+    p = [f"blocks.{i}" for i in blocks]
+    return p + ([f"token_refiner.blocks.{j}" for j in range(N_REFINER)] if refiner else [])
+
+
+# ---------------------------------------------------------------------------------------------- 1. hessiennes
+
+class Acc:
+    __slots__ = ("H", "n", "appels", "s_max")
+
+    def __init__(self):
+        self.H, self.n, self.appels, self.s_max = None, 0, 0, 0
+
+
+ACC: dict[str, Acc] = {}
+ACCV: dict[str, Acc] = {}           # contrôle : quelques blocs témoins, sur des clips hors calibrage
+PHASE = ["cal"]
+IDS: dict[int, str] = {}
+LINES = [2048]
+RNG = random.Random(1128)
+
+
+def capture(path: str, x: mx.array) -> None:
+    a = ACC[path] if PHASE[0] == "cal" else ACCV.get(path)
+    if a is None:
+        return
+    xf = x.reshape(-1, x.shape[-1])
+    r = xf.shape[0]
+    a.s_max = max(a.s_max, r)
+    if r > LINES[0]:
+        pas = r // LINES[0]
+        xf = xf[RNG.randrange(pas)::pas][: LINES[0]]
+    xf = xf.astype(mx.float32)
+    h = xf.T @ xf
+    a.H = h if a.H is None else a.H + h
+    a.n += xf.shape[0]
+    a.appels += 1
+    mx.eval(a.H)
+
+
+def installer_crochets() -> None:
+    import pli.gen.h3mlx.load as loader
+
+    for cls in (nn.Linear, nn.QuantizedLinear):
+        clean = cls.__dict__["__call__"]
+
+        def call(self, x, _clean=clean):
+            c = IDS.get(id(self))
+            if c is not None:
+                capture(c, x)
+            return _clean(self, x)
+        cls.__call__ = call
+
+    origin = loader.load_dit
+
+    def load_dit(*a, **k):
+        dit = origin(*a, **k)
+        IDS.clear()
+        for path, m in dit.named_modules():
+            if path in ACC:
+                IDS[id(m)] = path
+        manque = sorted(set(ACC) - set(IDS.values()))
+        if manque:
+            raise RuntimeError(f"couches introuvables dans le DiT : {manque[:4]}…")
+        return dit
+    loader.load_dit = load_dit
+
+
+def write_h(directory: Path, paths: list[str], acc: dict | None = None, sous: str = "H") -> None:
+    acc = ACC if acc is None else acc
+    paths = [c for c in paths if c in acc]
+    (directory / sous).mkdir(parents=True, exist_ok=True)
+    par_prefix: dict[str, dict[str, mx.array]] = {}
+    for c in paths:
+        p, _, lin = c.rpartition(".attn.") if ".attn." in c else c.rpartition(".mlp.")
+        lin = ("attn." if ".attn." in c else "mlp.") + lin
+        par_prefix.setdefault(p, {})[lin] = c
+    for p, lins in par_prefix.items():
+        d = {lin: acc[c].H for lin, c in lins.items() if acc[c].H is not None}
+        if not d:
+            continue
+        meta = {lin: json.dumps({"lines": acc[c].n, "appels": acc[c].appels, "s_max": acc[c].s_max}) for lin, c in lins.items()}
+        tmp = directory / sous / f"{p}.tmp.safetensors"
+        mx.save_safetensors(str(tmp), d, metadata=meta)
+        os.replace(tmp, directory / sous / f"{p}.safetensors")
+
+
+def read_h(directory: Path, p: str, sous: str = "H") -> tuple[dict[str, mx.array], dict[str, dict]]:
+    f = directory / sous / f"{p}.safetensors"
+    d, meta = mx.load(str(f), return_metadata=True)
+    return d, {k: json.loads(v) for k, v in meta.items() if k in LINEAIRES}
+
+
+def hessiennes(a: argparse.Namespace) -> int:
+    signal.signal(signal.SIGTERM, _stop)
+    output = Path(a.output)
+    (output / "clips").mkdir(parents=True, exist_ok=True)
+    LINES[0] = a.lines
+    pref = prefixes(blocks_de(a.blocks), a.refiner)
+    paths = [f"{p}.{lin}" for p in pref for lin in LINEAIRES]
+    for c in paths:
+        ACC[c] = Acc()
+    temoins = [f"blocks.{int(t)}" for t in a.temoins.split(",") if t != ""] if a.temoins else []
+    for t in temoins:
+        if t not in pref:
+            raise SystemExit(f"témoin {t} hors du groupe {a.blocks}")
+        for lin in LINEAIRES:
+            ACCV[f"{t}.{lin}"] = Acc()
+    state_file = output / "etat.json"
+    state = json.loads(state_file.read_text()) if state_file.exists() else {"faits": [], "blocks": a.blocks, "refiner": a.refiner}
+    if state["faits"]:
+        if state.get("blocks") != a.blocks or state.get("refiner") != a.refiner:
+            raise SystemExit(f"{state_file} : autre groupe ({state.get('blocks')}), dossier à changer")
+        for sous, mapping, ps in (("H", ACC, pref), ("Hv", ACCV, temoins)):
+            for p in ps:
+                if not (output / sous / f"{p}.safetensors").exists():
+                    continue
+                d, meta = read_h(output, p, sous)
+                for lin, h in d.items():
+                    acc = mapping[f"{p}.{lin}"]
+                    acc.H, acc.n, acc.appels, acc.s_max = h, meta[lin]["lines"], meta[lin]["appels"], meta[lin]["s_max"]
+        print(f"reprise : {len(state['faits'])} clips déjà vus", flush=True)
+    from pli.gen import h3mlx_cli
+    import subprocess
+
+    def read(f):
+        return [json.loads(l) for l in Path(f).read_text(encoding="utf-8").splitlines() if l.strip()] if f else []
+    prompts = read(a.prompts)
+    n_cal = len(prompts)
+    prompts += read(a.check) if temoins else []
+    # Encodeur de texte d'abord, pour tous les clips : son processus monte à 25,6 Gio (8 bits), il ne doit pas
+    # tourner à côté des H d'un groupe de blocs (31 Go pour 25 blocs).
+    te = output / "te"
+    te.mkdir(exist_ok=True)
+    call_system = subprocess.call
+    for i, q in enumerate(prompts):
+        f = te / f"{i:02d}.npz"
+        if not f.exists():
+            (te / f"{i:02d}.txt").write_text(q["p"], encoding="utf-8")
+            code = call_system([sys.executable, "-m", "pli.gen.h3mlx_cli", "te", "-d", str(h3mlx_cli.fl2va_dir(a.fl2va)),
+                                  "--prompt-file", str(te / f"{i:02d}.txt"), "--sortie", str(f), "--te-bits", str(a.te_bits)])
+            if code != 0 or not f.exists():
+                raise SystemExit(f"encodeur de texte, clip {i} : code {code}")
+    courant = [None]
+
+    def call(argv, *x, **k):
+        if list(argv[1:4]) == ["-m", "pli.gen.h3mlx_cli", "te"]:
+            shutil.copy(courant[0], argv[argv.index("--sortie") + 1])
+            return 0
+        return call_system(argv, *x, **k)
+    subprocess.call = call
+    installer_crochets()
+    t0 = time.perf_counter()
+    for i, q in enumerate(prompts):
+        if i in state["faits"]:
+            continue
+        PHASE[0] = "cal" if i < n_cal else "val"
+        tc = time.perf_counter()
+        courant[0] = te / f"{i:02d}.npz"
+        argv = ["-d", a.fl2va, "-p", q["p"], "-o", str(output / "clips" / f"{i:02d}.mp4"), "--transformer", a.transformer,
+                "--te-bits", str(a.te_bits), "--ssd-streaming", "--stream-memory", str(a.stream_memory),
+                "--width", str(q.get("width", 512)), "--height", str(q.get("height", 512)),
+                "--frames", str(q.get("frames", 25)), "--steps", str(q.get("steps", 12)), "--seed", str(q.get("seed", 42))]
+        code = h3mlx_cli.main(argv)
+        if code != 0:
+            raise SystemExit(f"clip {i} : h3mlx a rendu le code {code}")
+        mx.clear_cache()
+        state["faits"].append(i)
+        a0 = ACC[paths[0]]
+        print(f"clip {i} fait en {time.perf_counter() - tc:.0f} s ; lignes par couche {a0.n} (séquence {a0.s_max}), "
+              f"pic {mx.get_peak_memory() / 2**30:.1f} Gio", flush=True)
+        if STOP and len(state["faits"]) < len(prompts):
+            write_h(output, paths)
+            write_h(output, list(ACCV), ACCV, "Hv")
+            state_file.write_text(json.dumps(state))
+            print("arrêt demandé : H partielles écrites, reprise possible", flush=True)
+            return 143
+    te = time.perf_counter()
+    write_h(output, paths)
+    write_h(output, list(ACCV), ACCV, "Hv")
+    state["fini"] = True
+    state_file.write_text(json.dumps(state))
+    print(f"H écrites en {time.perf_counter() - te:.0f} s ; passe {time.perf_counter() - t0:.0f} s", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------- 2. quantifier
+
+def inverse_chol(H: mx.array, damp: float) -> mx.array:
+    """Facteur de Cholesky supérieur de l'inverse de H amortie (mlx-lm gptq.compute_inverse_hessian)."""
+    with mx.stream(mx.cpu):
+        n = H.shape[0]
+        H = H + mx.eye(n, dtype=mx.float32) * (damp * mx.mean(mx.diag(H)))
+        L = mx.linalg.cholesky(H)
+        Hi = mx.linalg.cholesky_inv(L)
+        U = mx.linalg.cholesky(Hi, upper=True)
+        mx.eval(U)
+    return U
+
+
+def _group(Wg, Ug, s, b):
+    """Une colonne après l'autre sur un groupe de 64 (mlx-lm gptq_error et sa mise à jour) ; Ug triangulaire
+    supérieure, donc la ligne entière Ug[k, :] ne touche que les colonnes k et suivantes."""
+    errs = []
+    for k in range(Wg.shape[1]):
+        w = Wg[:, k:k + 1]
+        q = mx.clip(mx.round((w - b) / s), 0.0, NIV) * s + b
+        e = (w - q) / Ug[k, k]
+        Wg = Wg - e @ Ug[k:k + 1, :]
+        errs.append(e)
+    return Wg, mx.concatenate(errs, axis=1)
+
+
+_group_c = mx.compile(_group)
+
+
+def wrap(q: mx.array) -> mx.array:
+    sh = mx.power(2, mx.arange(0, 32, BITS, dtype=mx.uint32))
+    q = q.astype(mx.uint32).reshape(q.shape[0], -1, 32 // BITS)
+    return mx.sum(q * sh, axis=-1).astype(mx.uint32)
+
+
+def unpack(w: mx.array) -> mx.array:
+    sh = mx.arange(0, 32, BITS, dtype=mx.uint32)
+    return ((w[..., None] >> sh) & NIV).reshape(w.shape[0], -1)
+
+
+def gptq(W: mx.array, U: mx.array, echelles_bf16: bool = True):
+    """W (R, N) float32 -> codes (R, N) float32, échelles et biais (R, N/64). Mêmes formules que mlx-lm."""
+    W = mx.array(W)
+    N = W.shape[1]
+    S, B = [], []
+    for i in range(0, N, GS):
+        j = i + GS
+        _, s, b = mx.quantize(W[:, i:j], group_size=GS, bits=BITS)
+        if echelles_bf16:
+            s, b = s.astype(mx.bfloat16).astype(mx.float32), b.astype(mx.bfloat16).astype(mx.float32)
+        Wg, err = _group_c(W[:, i:j], U[i:j, i:j], s, b)
+        W[:, i:j] = Wg
+        if j < N:
+            W[:, j:] = W[:, j:] - err @ U[i:j, j:]
+        mx.eval(W)
+        S.append(s)
+        B.append(b)
+    S, B = mx.concatenate(S, axis=1), mx.concatenate(B, axis=1)
+    Se, Be = mx.repeat(S, GS, axis=1), mx.repeat(B, GS, axis=1)
+    Q = mx.clip(mx.round((W - Be) / Se), 0.0, NIV)
+    mx.eval(Q)
+    return Q, S, B
+
+
+# flip de MACaQ (r2d2 banc/flip_mlx.py, 15/11/2026, d'après huawei-csl/MACaQ refine/macaq_refine_gguf.py:79-125)
+def _round(Q, G, S, Hf, Hd):
+    N = Q.shape[1]
+    up = 2 * S * G - S * S * Hd
+    dn = -2 * S * G - S * S * Hd
+    neg = mx.array(-float("inf"), dtype=mx.float32)
+    up = mx.where(Q < NIV, up, neg)
+    dn = mx.where(Q > 0, dn, neg)
+    everything = mx.concatenate([up, dn], axis=1)
+    idx = mx.argmax(everything, axis=1)
+    best = mx.take_along_axis(everything, idx[:, None], axis=1)[:, 0]
+    ok = best > 0
+    j = idx % N
+    d = mx.where(idx < N, 1.0, -1.0) * ok.astype(mx.float32)
+    sj = mx.take_along_axis(S, j[:, None], axis=1)[:, 0]
+    D = d * sj
+    G = G - D[:, None] * mx.take(Hf, j, axis=0)
+    Q = Q + d[:, None] * (mx.arange(N)[None, :] == j[:, None]).astype(mx.float32)
+    return Q, G, mx.sum(ok)
+
+
+_tour_c = mx.compile(_round)
+
+
+def loss(Wt, What, H):
+    E = Wt - What
+    return float(mx.sum((E @ H) * E))
+
+
+def flip(Wt, Q, S, Bx, H, lam, K, redo=64):
+    Hf = H + mx.eye(H.shape[0], dtype=mx.float32) * (lam * mx.mean(mx.diag(H)))
+    Hd = mx.diag(Hf)[None, :]
+    l0 = loss(Wt, S * Q + Bx, Hf)
+    G = (Wt - (S * Q + Bx)) @ Hf
+    mx.eval(G, Hf, Hd)
+    tours = move = 0
+    for t in range(K):
+        Q, G, n = _tour_c(Q, G, S, Hf, Hd)
+        mx.eval(Q, G, n)
+        n = int(n)
+        tours, move = t + 1, move + n
+        if n == 0:
+            break
+        if (t + 1) % redo == 0:
+            G = (Wt - (S * Q + Bx)) @ Hf
+            mx.eval(G)
+    l1 = loss(Wt, S * Q + Bx, Hf)
+    if l1 > l0 * (1 + 1e-5):
+        raise RuntimeError(f"l'objectif a monté : {l0} -> {l1}")
+    return Q, {"tours": tours, "deplacements": move}
+
+
+def read_bf16(index, key: str) -> mx.array:
+    from pli.gen.image_flux_stream import read_tensor, to_mlx
+    t = index.tenseurs[key]
+    return to_mlx(read_tensor(t), t[3])
+
+
+def quantifier(a: argparse.Namespace) -> int:
+    from pli.gen.image_flux_stream import Index
+    signal.signal(signal.SIGTERM, _stop)
+    dh, output = Path(a.hessiennes), Path(a.output)
+    for v in ("gptq", "flip"):
+        (output / v).mkdir(parents=True, exist_ok=True)
+    index = Index(a.source)
+    rapport = open(output / "rapport.jsonl", "a")
+    t0 = time.perf_counter()
+    for p in prefixes(blocks_de(a.blocks), a.refiner):
+        if (output / "flip" / f"{p}.safetensors").exists():
+            continue
+        if not (dh / "H" / f"{p}.safetensors").exists():
+            print(f"{p} : pas de H, sauté", flush=True)
+            continue
+        tb = time.perf_counter()
+        Hs, meta = read_h(dh, p)
+        Hv = read_h(dh, p, "Hv")[0] if (dh / "Hv" / f"{p}.safetensors").exists() else {}
+        sorties = {"gptq": {}, "flip": {}}
+        lines = []
+        for lin in LINEAIRES:
+            key = f"{p}.{lin}"
+            H = Hs[lin]
+            W16 = read_bf16(index, f"{key}.weight")
+            Wt = W16.astype(mx.float32)
+            ref = float(mx.sum((Wt @ H) * Wt))
+            # arrondi simple, comme le 4 bits publié
+            wr, sr, br = mx.quantize(W16, group_size=GS, bits=BITS)
+            e_rtn = loss(Wt, mx.dequantize(wr, sr, br, group_size=GS, bits=BITS).astype(mx.float32), H) / ref
+            tq = time.perf_counter()
+            U = inverse_chol(H, a.damp)
+            Q, S, B = gptq(Wt, U)
+            del U
+            Se, Be = mx.repeat(S, GS, axis=1), mx.repeat(B, GS, axis=1)
+            e_gptq = loss(Wt, Se * Q + Be, H) / ref
+            s_gptq = time.perf_counter() - tq
+            tf = time.perf_counter()
+            try:
+                Q2, rel = flip(Wt, Q, Se, Be, H, a.lam, a.flip) if a.flip > 0 else (Q, {"tours": 0, "deplacements": 0})
+            except RuntimeError as e:
+                print(f"  {key} flip refusé ({e}) : gptq gardé", flush=True)
+                Q2, rel = Q, {"tours": -1, "deplacements": 0}
+            e_flip = loss(Wt, Se * Q2 + Be, H) / ref
+            s_flip = time.perf_counter() - tf
+            val = {}
+            if lin in Hv:
+                hv = Hv[lin]
+                rv = float(mx.sum((Wt @ hv) * Wt))
+                Wr = mx.dequantize(wr, sr, br, group_size=GS, bits=BITS).astype(mx.float32)
+                val = {"val_rtn": loss(Wt, Wr, hv) / rv, "val_gptq": loss(Wt, Se * Q + Be, hv) / rv,
+                       "val_flip": loss(Wt, Se * Q2 + Be, hv) / rv}
+                del Wr, hv
+            s16, b16 = S.astype(mx.bfloat16), B.astype(mx.bfloat16)
+            for v, q in (("gptq", Q), ("flip", Q2)):
+                w = wrap(q)
+                assert w.shape == wr.shape, (key, w.shape, wr.shape)
+                sorties[v].update({f"{key}.weight": w, f"{key}.scales": s16, f"{key}.biases": b16})
+            mx.eval(sorties["gptq"], sorties["flip"])
+            l = {"layer": key, "forme": list(Wt.shape), "lignes_h": meta[lin]["lines"], "rtn": e_rtn, "gptq": e_gptq,
+                 "flip": e_flip, "gain_gptq": e_rtn / e_gptq if e_gptq else None, "gain_flip": e_rtn / e_flip if e_flip else None,
+                 "s_gptq": round(s_gptq, 1), "s_flip": round(s_flip, 1), **rel, **val}
+            lines.append(l)
+            rapport.write(json.dumps(l) + "\n")
+            rapport.flush()
+            print(f"  {key:34s} rtn {e_rtn:.5f} gptq {e_gptq:.5f} (x{l['gain_gptq']:.2f}) flip {e_flip:.5f} "
+                  f"(x{l['gain_flip']:.2f}) {s_gptq:.0f}+{s_flip:.0f} s"
+                  + (f" | contrôle rtn {val['val_rtn']:.5f} gptq {val['val_gptq']:.5f} flip {val['val_flip']:.5f}" if val else ""),
+                  flush=True)
+            del H, W16, Wt, Q, Q2, Se, Be
+            mx.clear_cache()
+        for v in ("gptq", "flip"):
+            mx.save_safetensors(str(output / v / f"{p}.safetensors"), sorties[v], metadata={"format": "mlx"})
+        print(f"{p} : {time.perf_counter() - tb:.0f} s, pic {mx.get_peak_memory() / 2**30:.1f} Gio", flush=True)
+        del Hs, sorties
+        mx.clear_cache()
+        if STOP:
+            print("arrêt demandé : reprise possible", flush=True)
+            return 143
+    print(f"quantification : {time.perf_counter() - t0:.0f} s", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------- 3. assembler
+
+def assembler(a: argparse.Namespace) -> int:
+    """``--huit SUFFIXES --base8 DIT_8BITS`` (29/11, après la mesure : le 4 bits calibré reste loin du 8 bits) : les couches
+    de ces suffixes (ex. ``mlp.fc2``) viennent du 8 bits, les autres du 4 bits calibré ; quant_config.json les nomme
+    dans ``overrides`` (load_dit les lit)."""
+    base, q, out = Path(a.base), Path(a.output_q) / a.variant, Path(a.output)
+    eight = tuple(x for x in (a.eight or "").split(",") if x)
+    if eight and not a.base8:
+        raise SystemExit("--huit demande --base8")
+    neufs8: dict[str, Path] = {}
+    if eight:
+        idx8 = json.loads((Path(a.base8) / "model.safetensors.index.json").read_text())["weight_map"]
+        neufs8 = {k: Path(a.base8) / f for k, f in idx8.items()
+                  if k.startswith("blocks.") and any(k.endswith(f".{h}.{t}") for h in eight for t in ("weight", "scales", "biases"))}
+    out.mkdir(parents=True, exist_ok=True)
+    neufs: dict[str, Path] = {}
+    for f in sorted(q.glob("*.safetensors")):
+        for key in mx.load(str(f)):
+            neufs[key] = f
+    index = json.loads((base / "model.safetensors.index.json").read_text())
+    # Les 50 blocs doivent tous avoir leur version calibrée ; le token refiner garde l'arrondi simple du 4 bits publié
+    # s'il n'en a pas : son entrée (le texte seul) est la même à toutes les étapes d'un clip, quelques milliers de
+    # lignes distinctes pour 5 376 entrées, trop peu pour une H fiable.
+    core = {key for key in index["weight_map"] if any(key.endswith(f".{lin}.{t}") for lin in LINEAIRES
+                                                        for t in ("weight", "scales", "biases"))}
+    manque = sorted(c for c in core - set(neufs) if c.startswith("blocks."))
+    if manque:
+        raise SystemExit(f"{len(manque)} tenseurs des blocs sans version calibrée (ex. {manque[:3]}) : quantifier d'abord")
+    targets = (core & set(neufs)) | set(neufs8)
+    cache: dict[Path, dict] = {}
+    remplaces = 0
+    overrides: dict[str, int] = {}
+    for name in sorted(set(index["weight_map"].values())):
+        d = dict(mx.load(str(base / name)))
+        for key in list(d):
+            if key in targets:
+                f = neufs8.get(key) or neufs[key]
+                if f not in cache:
+                    cache.clear()
+                    cache[f] = mx.load(str(f))
+                n = cache[f][key]
+                if key in neufs8:
+                    overrides[key.rsplit(".", 1)[0]] = 8
+                elif n.shape != d[key].shape:
+                    raise SystemExit(f"{key} : forme {n.shape} contre {d[key].shape} dans le 4 bits publié")
+                d[key] = n.astype(d[key].dtype)
+                remplaces += 1
+        mx.eval(list(d.values()))
+        mx.save_safetensors(str(out / name), d, metadata={"format": "mlx"})
+        print(f"{name} écrit", flush=True)
+        del d
+        mx.clear_cache()
+    for f in ("config.json", "model.safetensors.index.json", "LICENSE"):
+        if (base / f).exists():
+            shutil.copy(base / f, out / f)
+    qc = json.loads((base / "quant_config.json").read_text())
+    qc.update({"methode": f"{a.variant} (tools/h3mlx-gptq, PLI 7.6.7)" + (f", {'+'.join(eight)} en 8 bits" if eight else ""),
+               "base": str(base), "tenseurs_remplaces": remplaces})
+    if overrides:
+        qc["overrides"] = dict(sorted(overrides.items()))
+    if neufs8:                                    # sizes changed: the index total follows
+        idx = json.loads((out / "model.safetensors.index.json").read_text())
+        idx["metadata"]["total_size"] = sum(f.stat().st_size for f in out.glob("model-*.safetensors"))
+        (out / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2))
+    (out / "quant_config.json").write_text(json.dumps(qc, indent=2))
+    print(json.dumps(qc), flush=True)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="h3mlx-gptq", description=__doc__.splitlines()[0])
+    sp = p.add_subparsers(dest="cmd", required=True)
+    h = sp.add_parser("hessiennes")
+    h.add_argument("output")
+    h.add_argument("--prompts", required=True)
+    h.add_argument("--blocs", dest='blocks', required=True)
+    h.add_argument("--refiner", action="store_true")
+    h.add_argument("--controle", dest='check', help="prompts hors calibrage (jsonl), rendus après, pour les blocs --temoins")
+    h.add_argument("--temoins", default="", help="blocs témoins, ex. 0,12,24 : H de contrôle sur les clips --controle")
+    h.add_argument("--lignes", dest='lines', type=int, default=2048)
+    h.add_argument("--fl2va", required=True)
+    h.add_argument("--transformer", required=True)
+    h.add_argument("--stream-memory", type=float, default=4)
+    h.add_argument("--te-bits", type=int, default=8)
+    qz = sp.add_parser("quantifier")
+    qz.add_argument("hessiennes")
+    qz.add_argument("source")
+    qz.add_argument("output")
+    qz.add_argument("--blocs", dest='blocks', default="0-49")
+    qz.add_argument("--refiner", action="store_true")
+    qz.add_argument("--damp", type=float, default=0.05)
+    qz.add_argument("--flip", type=int, default=512)
+    qz.add_argument("--lam", type=float, default=0.05)
+    asb = sp.add_parser("assembler")
+    asb.add_argument("base")
+    asb.add_argument("output_q")
+    asb.add_argument("variant", choices=("gptq", "flip"))
+    asb.add_argument("output")
+    asb.add_argument("--huit", dest='eight', default="", help="suffixes pris du 8 bits, ex. mlp.fc2 ou attn.qkv_proj,attn.out_proj")
+    asb.add_argument("--base8", default="", help="le DiT 8 bits (tools/h3mlx-quantifier)")
+    a = p.parse_args(argv)
+    return {"hessiennes": hessiennes, "quantifier": quantifier, "assembler": assembler}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

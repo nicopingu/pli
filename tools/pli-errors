@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""pli-errors [scan|summary|tests] (05/12/2026; Nicolas: « un fichier log d'erreur ou de warning pour pli »).
+
+scan    : reads what the PLI logs (PLI_ERRORS_LOGS, default ~/serveurs/logs/pli-*.log) gained since the last scan and
+          takes out the errors (Python traces, failed or error lines, HTTP 5xx answers) and the warnings (Python
+          warnings, warning lines). Each one has a signature (type, message without numbers or ids, last PLI place in
+          the trace); it goes to pli-errors.log (the whole trace the first time, one line after) and to the summary
+          pli-errors.json (count, first and last time, log, PLI file). A line that starts with a date and time (the
+          launcher's timestamps) keeps it; otherwise the time is the scan's (launchd scans every 2 min). What was there
+          before the first scan is marked "history".
+summary : the summary, errors first, most recent first (--all: the warnings too).
+tests   : the PLI files the errors name, and the tests that depend on them (pli-affected-tests --files): an error in
+          service points at the code and its tests, where pli-affected-tests alone could miss a dynamic import.
+Reads the logs only; writes pli-errors.log, pli-errors.json and .pli-errors-state.json."""
+from __future__ import annotations
+
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+LOGS = Path(os.environ.get("PLI_ERRORS_LOGS", Path.home() / "serveurs/logs"))
+OUT, SUMMARY, STATE = LOGS / "pli-errors.log", LOGS / "pli-errors.json", LOGS / ".pli-errors-state.json"
+REPO = Path(os.environ.get("PLI_ERRORS_REPO", Path.home() / "dev/pli-main"))
+READ_MAX = 64 << 20                          # at most 64 MB read per log and per scan
+
+STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ")
+EXC = re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Warning|Fault)|[a-z_]+\.[A-Z]\w+)(?::\s?(.*))?$")
+FRAME = re.compile(r'^\s+File "([^"]+)", line (\d+), in (\S+)')
+PYWARN = re.compile(r"^(\S+\.py):(\d+): (\w+Warning): (.*)$")
+HTTP5 = re.compile(r'"[A-Z]+ (\S+) HTTP/[\d.]+" (5\d\d)\b')
+ERR = re.compile(r"\b(error|failed|failure|fatal|crash(?:ed)?)\b", re.I)
+WARN = re.compile(r"\bwarning\b", re.I)
+TRACE = "Traceback (most recent call last)"
+
+
+def normal(text: str) -> str:
+    t = re.sub(r"req-[0-9a-z]+", "req-X", text)
+    t = re.sub(r"0x[0-9a-f]+|\b[0-9a-f]{8,}\b", "H", t)
+    t = re.sub(r"\d+", "N", t)
+    return t[:220]
+
+
+def pli_place(frames: list[tuple[str, str, str]]) -> tuple[str, str]:
+    """The last frame inside src/pli: ("server/prompt_fill.py:_fill", "server/prompt_fill.py:233")."""
+    for f, line, fn in reversed(frames):
+        if "/src/pli/" in f:
+            rel = f.split("/src/pli/", 1)[1]
+            return f"{rel}:{fn}", f"{rel}:{line}"
+    if frames:
+        f, line, fn = frames[-1]
+        return f"{Path(f).name}:{fn}", f"{Path(f).name}:{line}"
+    return "", ""
+
+
+def events(lines: list[tuple[str, str]]):
+    """(level, type, message, frames, block, stamp) for each error or warning; lines are (stamp, text)."""
+    i, n = 0, len(lines)
+    while i < n:
+        stamp, l = lines[i]
+        if l.startswith(TRACE):
+            block, frames, j = [l], [], i + 1
+            while j < n:
+                m = lines[j][1]
+                if m.startswith(TRACE):
+                    break                     # two traces mixed (parallel threads): the next one takes over
+                block.append(m)
+                c = FRAME.match(m)
+                if c:
+                    frames.append(c.groups())
+                elif m and not m[0].isspace():
+                    break
+                j += 1
+            if j < n and lines[j][1].startswith(TRACE):
+                i = j
+                continue
+            e = EXC.match(block[-1])
+            kind, msg = (e.group(1), e.group(2) or "") if e else ("Trace", block[-1])
+            yield ("ERROR", kind, msg, frames, block[:80], stamp)
+            i = j + 1
+            continue
+        w = PYWARN.match(l)
+        if w:
+            yield ("WARNING", w.group(3), w.group(4), [(w.group(1), w.group(2), "")], [l], stamp)
+            i += 2 if i + 1 < n and lines[i + 1][1].lstrip().startswith("warnings.warn") else 1
+            continue
+        h = HTTP5.search(l)
+        if h:
+            yield ("ERROR", f"HTTP {h.group(2)}", h.group(1), [], [l], stamp)
+        elif l.startswith("Exception occurred during processing of request"):
+            pass                              # the trace that follows carries it
+        elif l.startswith("[") and ERR.search(l):
+            yield ("ERROR", l.split("]", 1)[0] + "]", l.split("]", 1)[1].strip(), [], [l], stamp)
+        elif l.startswith("[") and WARN.search(l):
+            yield ("WARNING", l.split("]", 1)[0] + "]", l.split("]", 1)[1].strip(), [], [l], stamp)
+        i += 1
+
+
+def read_json(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def split_stamp(raw: str) -> tuple[str, str]:
+    line = raw.split("\r")[-1]
+    m = STAMP.match(line)
+    return (m.group(1)[:16], line[m.end():]) if m else ("", line)
+
+
+def scan() -> int:
+    state, summary = read_json(STATE, {}), read_json(SUMMARY, {})
+    first_scan = not STATE.exists()
+    now = time.strftime("%Y-%m-%d %H:%M")
+    found = 0
+    with OUT.open("a", encoding="utf-8") as out:
+        for log in sorted(LOGS.glob("pli-*.log")):
+            if log.name.startswith(("pli-errors", "pli-erreurs")):     # its own output (and the first version's)
+                continue
+            st = log.stat()
+            known = state.get(log.name, {})
+            pos = known.get("pos", 0)
+            if known.get("ino") != st.st_ino or st.st_size < pos:     # log replaced or truncated
+                pos = 0
+            if st.st_size == pos:
+                continue
+            start = max(pos, st.st_size - READ_MAX)
+            with log.open("rb") as f:
+                f.seek(start)
+                data = f.read()
+            end = data.rfind(b"\n")
+            if end < 0:
+                continue
+            lines = [split_stamp(x) for x in data[: end + 1].decode("utf-8", errors="replace").split("\n")]
+            default = f"history (before {now})" if first_scan or not known else now
+            for level, kind, msg, frames, block, stamp in events(lines):
+                when = stamp or default
+                place, line = pli_place(frames)
+                sig = hashlib.sha256(f"{kind}|{normal(msg)}|{place}".encode()).hexdigest()[:8]
+                r = summary.get(sig)
+                if r is None:
+                    r = summary[sig] = {"level": level, "type": kind, "message": msg[:300], "place": place,
+                                        "line": line, "log": log.name, "count": 0, "first": when}
+                    out.write(f"{when} {level} {log.name} [{sig}] {kind}: {msg[:300]}" + (f" ({line})" if line else "") + "\n")
+                    if len(block) > 1:
+                        out.write("".join(f"    {b}\n" for b in block))
+                elif not when.startswith("history"):
+                    out.write(f"{when} {level} {log.name} [{sig}] again ({r['count'] + 1}) {kind}: {msg[:160]}\n")
+                r["count"] += 1
+                r["last"], r["line"] = when, line or r["line"]
+                found += 1
+            state[log.name] = {"ino": st.st_ino, "pos": start + end + 1}
+    for path, value in ((SUMMARY, json.dumps(summary, ensure_ascii=False, indent=1)), (STATE, json.dumps(state))):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(value)
+        tmp.replace(path)
+    if sys.stdout.isatty() or "-v" in sys.argv:
+        print(f"[pli-errors] {found} occurrences read, {len(summary)} signatures")
+    return 0
+
+
+def summary_cmd() -> int:
+    summary = read_json(SUMMARY, {})
+    everything = "--all" in sys.argv
+    def key(kv):
+        last = kv[1].get("last", "")
+        return (kv[1]["level"] != "ERROR", last.startswith("history"), "".join(chr(255 - ord(c)) for c in last))
+    for sig, r in sorted(summary.items(), key=key):
+        if r["level"] == "WARNING" and not everything:
+            continue
+        last = "history" if r.get("last", "").startswith("history") else r.get("last", "")
+        print(f"{r['level']:7} {r['count']:5} {last:16} [{sig}] {r['type']}: {r['message'][:110]}"
+              + (f" ({r['line']})" if r["line"] else ""))
+    return 0
+
+
+def tests_cmd() -> int:
+    summary = read_json(SUMMARY, {})
+    files = sorted({"src/pli/" + r["line"].rsplit(":", 1)[0] for r in summary.values()
+                    if r["level"] == "ERROR" and r["line"] and (REPO / "src/pli" / r["line"].rsplit(":", 1)[0]).exists()})
+    if not files:
+        print("no PLI file named by the errors")
+        return 0
+    print("PLI files named by the errors:", *files, sep="\n  ")
+    tool = REPO / "tools/pli-affected-tests"
+    if not tool.exists():
+        print(f"{tool} missing: tests not computed")
+        return 0
+    return subprocess.call([sys.executable, str(tool), "--files", *files] + (["--run"] if "--run" in sys.argv else []))
+
+
+if __name__ == "__main__":
+    command = next((a for a in sys.argv[1:] if not a.startswith("-")), "scan")
+    sys.exit({"scan": scan, "summary": summary_cmd, "tests": tests_cmd}.get(command, lambda: (print(__doc__), 2)[1])())

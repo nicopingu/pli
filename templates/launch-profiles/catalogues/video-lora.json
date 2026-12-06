@@ -1,0 +1,35 @@
+{
+  "h3": "${PLI_H3}",
+  "default": "h3",
+  "ssd_streaming": true,
+  "models": {
+    "h3": {
+      "path": "${PLI_MODELE_VIDEO}",
+      "memory_gb": 12,
+      "resident_memory_gb": 43
+    }
+  },
+  "lora": {
+    "turbo": {
+      "path": "${PLI_LORA_VIDEO}",
+      "force": 1.0,
+      "mode": "sauvegardee",
+      "base": [
+        "h3"
+      ],
+      "steps": 8
+    }
+  },
+  "fusions": [
+    "${PLI_DONNEES}/video/fusions"
+  ],
+  "merges_dir": "${PLI_DONNEES}/video/fusions",
+  "cache_merges": "${PLI_DONNEES}/video/cache-fusions",
+  "cache_go": 70,
+  "fusion": {
+    "python": "${PLI_FUSION_PYTHON}",
+    "script": "${PLI_FUSION_SCRIPT}",
+    "size_gb": 62,
+    "margin_gb": 4
+  }
+}

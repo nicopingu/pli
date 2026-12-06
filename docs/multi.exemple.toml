@@ -1,0 +1,59 @@
+# PLI 6, pli serve MODEL ... --multi docs/multi.exemple.toml: a translation of ~/serveurs/protocole/config.yaml (18/11/2026).
+# The API key is NOT here: --api-key-file ~/serveurs/llama.key on the command line (docs/multi.lancer.exemple.sh).
+
+[multi]
+load_wait_s = 900                       # llama-swap's healthCheckTimeout, for the external models
+unload_wait_s = 300                         # /unload waits this long for the 27B's requests
+recall_file = "~/serveurs/protocole/rappel.actif"   # relais.py: the reminder line while this file exists
+state_dir = "~/serveurs/pli/multi"            # pid of the external models (cleaning up an orphan)
+
+# The model of the command line (the 27B). Its child, its set-aside and its gate: as --supervise.
+[main]
+name = "qwen3.8-27b"
+alias = ["expert", "expert-pense", "rapide", "code", "deleg", "pense", "difficile"]
+title = "Sabi-Noema (Qwen3.8-27B réentraîné par sabicap, PLI, brouillons DFlash2, vision)"
+
+# llama-swap's filters.setParamsByID: one table per requested name; "?" = only if the request does not carry it
+[main.parameters.expert]
+"chat_template_kwargs.enable_thinking" = false
+[main.parameters.expert-pense]
+"chat_template_kwargs.enable_thinking" = true
+"reasoning_effort?" = "low"
+[main.parameters.rapide]
+"chat_template_kwargs.enable_thinking" = false
+[main.parameters.code]
+"chat_template_kwargs.enable_thinking" = false
+[main.parameters.deleg]
+"chat_template_kwargs.enable_thinking" = false
+[main.parameters.pense]
+"chat_template_kwargs.enable_thinking" = true
+"reasoning_effort?" = "low"
+[main.parameters.difficile]
+"chat_template_kwargs.enable_thinking" = true
+"reasoning_effort?" = "xhigh"
+
+# The router: a supervised external process, loaded at start, never set aside with the 27B.
+[[model]]
+name = "aiguilleur"
+title = "LFM2.5-8B-A1B (Liquid AI, MLX 8bit) : aiguilleur de Shyrka et petit modèle de Hermes"
+type = "externe"
+port = 10001
+command = "/Users/c3po/serveurs/protocole/lfm.sh {port} 8bit"
+health = "/health"
+upstream_name = "default_model"                      # llama-swap's useModelName: mlx_lm.server loads the model of --model
+load_at_startup = true                      # hooks.on_startup.preload
+with_main = false                           # true: stopped and started again with the 27B (an explicit memory decision)
+# memoire_go = 22                               # PLI 7.2.1: free memory needed to start (plus the reading floor), 0: not checked
+# arret_inactif_s = 600                          # PLI 7.2.1: stopped after this many seconds without a request, 0: never
+ready_wait_s = 300
+stop_s = 30
+log = "/Users/c3po/serveurs/logs/pli-aiguilleur.log"
+
+# Variant: the router served by PLI (family lfm2_moe), in place of mlx_lm.server
+# [[modele]]
+# nom = "aiguilleur"
+# type = "pli"
+# port = 10001
+# modele = "/Users/c3po/modeles-mlx/lfm25/8bit"
+# args = ["--context", "16384"]
+# env = { HF_HUB_OFFLINE = "1" }
