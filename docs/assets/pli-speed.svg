@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="400" viewBox="0 0 900 400" role="img" aria-label="PLI speed on an M1 Ultra 64 GB with Qwen3.8-27B 4-bit: writing 111.2, 45.8, 49.2 and 34.1 tokens per second and prompt reading 191, 323, 285 and 213 tokens per second for prompts of 62, 8k, 32k and 96k tokens" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
-<title>PLI speed on an M1 Ultra 64 GB with Qwen3.8-27B 4-bit: writing 111.2, 45.8, 49.2 and 34.1 tokens per second and prompt reading 191, 323, 285 and 213 tokens per second for prompts of 62, 8k, 32k and 96k tokens</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="400" viewBox="0 0 900 400" role="img" aria-label="PLI speed on an M1 Ultra 64 GB with Qwen4-35B-A3B: writing 100.2, 86.4, 84.8 and 78.3 tokens per second and prompt reading 401, 914, 858 and 835 tokens per second for prompts of 73, 8k, 32k and 64k tokens" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+<title>PLI speed on an M1 Ultra 64 GB with Qwen4-35B-A3B: writing 100.2, 86.4, 84.8 and 78.3 tokens per second and prompt reading 401, 914, 858 and 835 tokens per second for prompts of 73, 8k, 32k and 64k tokens</title>
 <defs>
 <pattern id="hatch" patternUnits="userSpaceOnUse" width="7" height="7" patternTransform="rotate(35)"><line x1="0" y1="0" x2="0" y2="7" stroke="#D9772B" stroke-width="1.6"/></pattern>
 <pattern id="hatch2" patternUnits="userSpaceOnUse" width="7" height="7" patternTransform="rotate(35)"><line x1="0" y1="0" x2="0" y2="7" stroke="#2F7F86" stroke-width="1.6"/></pattern>
@@ -8,42 +8,44 @@
 </defs>
 <rect x="0.5" y="0.5" width="899" height="399" rx="14" fill="#FBFAF6" stroke="#C9CCD6"/>
 <text x="36" y="46" font-size="19" font-weight="650" fill="#1C2541" text-anchor="start">Speed by prompt size</text>
-<text x="36" y="70" font-size="13" font-weight="400" fill="#5B6683" text-anchor="start">Qwen3.8-27B 4-bit, one request at a time, M1 Ultra 64 GB (public suite, PLI 4.0.0)</text>
+<text x="36" y="70" font-size="13" font-weight="400" fill="#5B6683" text-anchor="start">Qwen4-35B-A3B (oQ4e, MTP), one request at a time, M1 Ultra 64 GB (public suite pli-bench-v2, PLI 0.8.0)</text>
 <line x1="90" y1="294.0" x2="860" y2="294.0" stroke="#C9CCD6" stroke-width="1"/>
 <text x="80" y="298.0" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">0</text>
-<line x1="90" y1="239.7" x2="860" y2="239.7" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="80" y="243.71428571428572" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">100</text>
-<line x1="90" y1="185.4" x2="860" y2="185.4" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="80" y="189.42857142857144" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">200</text>
-<line x1="90" y1="131.1" x2="860" y2="131.1" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="80" y="135.14285714285714" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">300</text>
-<rect x="124.2" y="233.6" width="58" height="60.4" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
-<text x="153.25" y="226.6342857142857" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">111.2</text>
-<rect x="190.2" y="190.3" width="58" height="103.7" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
-<text x="219.25" y="183.31428571428572" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">191</text>
-<text x="186.25" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">62 tokens</text>
-<text x="186.25" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 0.32 s</text>
-<rect x="316.8" y="269.1" width="58" height="24.9" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
-<text x="345.75" y="262.13714285714286" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">45.8</text>
-<rect x="382.8" y="118.7" width="58" height="175.3" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
-<text x="411.75" y="111.65714285714287" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">323</text>
+<line x1="90" y1="246.5" x2="860" y2="246.5" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="80" y="250.5" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">250</text>
+<line x1="90" y1="199.0" x2="860" y2="199.0" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="80" y="203.0" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">500</text>
+<line x1="90" y1="151.5" x2="860" y2="151.5" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="80" y="155.5" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">750</text>
+<line x1="90" y1="104.0" x2="860" y2="104.0" stroke="#C9CCD6" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="80" y="108.0" font-size="11" font-weight="400" fill="#5B6683" text-anchor="end">1000</text>
+<rect x="124.2" y="275.0" width="58" height="19.0" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
+<text x="153.20" y="268.0" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">100.2</text>
+<rect x="190.2" y="217.8" width="58" height="76.2" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
+<text x="219.20" y="210.8" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">401</text>
+<text x="186.25" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">73 tokens</text>
+<text x="186.25" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 0.18 s</text>
+<rect x="316.7" y="277.6" width="58" height="16.4" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
+<text x="345.70" y="270.6" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">86.4</text>
+<rect x="382.7" y="120.3" width="58" height="173.7" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
+<text x="411.70" y="113.3" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">914</text>
 <text x="378.75" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">8k</text>
-<text x="378.75" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 24.8 s</text>
-<rect x="509.2" y="267.3" width="58" height="26.7" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
-<text x="538.25" y="260.2914285714286" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">49.2</text>
-<rect x="575.2" y="139.3" width="58" height="154.7" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
-<text x="604.25" y="132.28571428571428" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">285</text>
+<text x="378.75" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 8.8 s</text>
+<rect x="509.2" y="277.9" width="58" height="16.1" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
+<text x="538.20" y="270.9" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">84.8</text>
+<rect x="575.2" y="131.0" width="58" height="163.0" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
+<text x="604.20" y="124.0" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">858</text>
 <text x="571.25" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">32k</text>
-<text x="571.25" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 112 s</text>
-<rect x="701.8" y="275.5" width="58" height="18.5" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
-<text x="730.75" y="268.48857142857145" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">34.1</text>
-<rect x="767.8" y="178.4" width="58" height="115.6" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
-<text x="796.75" y="171.37142857142857" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">213</text>
-<text x="763.75" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">96k</text>
-<text x="763.75" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 450 s</text>
+<text x="571.25" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 37.2 s</text>
+<rect x="701.7" y="279.1" width="58" height="14.9" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.6"/>
+<text x="730.70" y="272.1" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">78.3</text>
+<rect x="767.7" y="135.3" width="58" height="158.7" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.6"/>
+<text x="796.70" y="128.3" font-size="13" font-weight="650" fill="#1C2541" text-anchor="middle">835</text>
+<text x="763.75" y="316" font-size="13.5" font-weight="600" fill="#1C2541" text-anchor="middle">64k</text>
+<text x="763.75" y="334" font-size="11.5" font-weight="400" fill="#5B6683" text-anchor="middle">first token 76.6 s</text>
 <rect x="90" y="361" width="14" height="14" fill="url(#hatch)" stroke="#D9772B" stroke-width="1.4"/>
 <text x="112" y="372" font-size="12.5" font-weight="400" fill="#1C2541" text-anchor="start">writing (tok/s)</text>
 <rect x="240" y="361" width="14" height="14" fill="url(#hatch2)" stroke="#2F7F86" stroke-width="1.4"/>
 <text x="262" y="372" font-size="12.5" font-weight="400" fill="#1C2541" text-anchor="start">prompt reading (tok/s)</text>
-<text x="860" y="372" font-size="12" font-weight="400" fill="#5B6683" text-anchor="end">a saved conversation skips the reading: 0.12 s for 13,939 tokens</text>
+<text x="860" y="372" font-size="12" font-weight="400" fill="#5B6683" text-anchor="end">8-turn agent session, 6k to 50k tokens: 90 s in all (oMLX 0.8.5: 126 s)</text>
 </svg>

@@ -9,7 +9,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pli-at-a-glance-dark.svg">
-  <img src="docs/assets/pli-at-a-glance.svg" alt="PLI at a glance: 111 tok/s writing, 229k-token context, 0.12 s to resume a saved conversation, five model families on one Mac">
+  <img src="docs/assets/pli-at-a-glance.svg" alt="PLI at a glance with Qwen4-35B-A3B: 100 tok/s writing, 262k-token context, 835 tok/s prompt reading at 64k, five model families on one Mac">
 </picture>
 
 PLI ("Parallel Linked Inference") is a local AI server for Apple Silicon, tuned for the Mac Studio M1 Ultra (64 GB).
@@ -63,19 +63,26 @@ mlx-lm 0.32.2 and Kapitsa 0.2.43 do not serve Qwen4-35B-A3B.
 
 <details><summary>The numbers, and how they are measured</summary>
 
-Qwen3.8-27B 4-bit, one request at a time, public suite (PLI 4.0.0; how it is measured: [docs/benchmark.md](docs/benchmark.md#measurements)).
+Qwen4-35B-A3B (oQ4e with its MTP head), one request at a time, public suite pli-bench-v2, thinking off (PLI 0.8.0;
+how it is measured: [docs/benchmark.md](docs/benchmark.md#measurements)).
 
-| Measure | 62-token prompt | 8k | 32k | 96k |
-| --- | ---: | ---: | ---: | ---: |
-| Writing (tok/s) | 111.2 | 45.8 | 49.2 | 34.1 |
-| Prompt reading (tok/s) | 191 | 323 | 285 | 213 |
-| Time to the first token | 0.32 s | 24.8 s | 112 s | 450 s |
+| Measure | 73-token prompt | 1k | 8k | 32k | 64k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Writing (tok/s) | 100.2 | 93.1 | 86.4 | 84.8 | 78.3 |
+| Prompt reading (tok/s) | 401 | 923 | 914 | 858 | 835 |
+| Time to the first token | 0.18 s | 1.08 s | 8.75 s | 37.2 s | 76.6 s |
+
+Qwen3.8-27B 4-bit, same suite (PLI 4.0.0): writing 111.2 / 45.8 / 49.2 / 34.1 tok/s and prompt reading
+191 / 323 / 285 / 213 tok/s for prompts of 62, 8k, 32k and 96k tokens.
 
 </details>
 
-A saved conversation is taken up without being read again: 0.12 s to the first token for 13,939 tokens (5.6.1).
+A saved conversation is taken up without being read again: 0.12 s to the first token for 13,939 tokens (Qwen3.8-27B,
+5.6.1). On an 8-turn agent session with Qwen4-35B-A3B (6,452 to 50,537 tokens), the first words come in 72 s in all
+and the whole session takes 90 s (oMLX 0.8.5: 109 s and 126 s).
 
-Context window: 229,376 tokens with the launch profiles, 4 conversations at a time.
+Context window: 262,144 tokens for Qwen4-35B-A3B and 229,376 for Qwen3.8-27B with the launch profiles, 4 conversations
+at a time.
 
 ## Models: text, voice, images, video
 
